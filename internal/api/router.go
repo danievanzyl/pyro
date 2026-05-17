@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"path"
 	"regexp"
 	"strings"
 	"time"
@@ -29,6 +30,15 @@ var validName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 
 // maxRequestBody limits JSON request body size to prevent OOM from oversized payloads.
 const maxRequestBody = 1 << 20 // 1 MiB
+
+// isReservedWorkspacePath reports whether p targets the Pyro-reserved
+// /workspace/.pyro/ namespace. Used to refuse writes to the identity beacon
+// and any future metadata under that prefix. Path is cleaned first so
+// traversal segments can't sneak past the prefix check.
+func isReservedWorkspacePath(p string) bool {
+	cleaned := path.Clean("/" + strings.TrimLeft(p, "/"))
+	return cleaned == "/workspace/.pyro" || strings.HasPrefix(cleaned, "/workspace/.pyro/")
+}
 
 // validateEnvKeys rejects env var keys that contain '=' or are empty.
 func validateEnvKeys(env map[string]string) string {
@@ -532,6 +542,11 @@ func (s *Server) handleExecInSandbox(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleFileWrite(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	filePath := "/" + chi.URLParam(r, "*")
+
+	if isReservedWorkspacePath(filePath) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "path is reserved by pyro: " + filePath})
+		return
+	}
 
 	if ok := s.requireRunningSandbox(w, r, id); !ok {
 		return
