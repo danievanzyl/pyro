@@ -28,6 +28,34 @@ type Sandbox struct {
 	StateDir   string       `json:"state_dir"`
 }
 
+// WorkspaceStatus represents the lifecycle state of a Workspace.
+type WorkspaceStatus string
+
+const (
+	WorkspaceStatusCreating    WorkspaceStatus = "creating"
+	WorkspaceStatusReady       WorkspaceStatus = "ready"
+	WorkspaceStatusAttached    WorkspaceStatus = "attached"
+	WorkspaceStatusNeedsRepair WorkspaceStatus = "needs_repair"
+	WorkspaceStatusDeleting    WorkspaceStatus = "deleting"
+)
+
+// Workspace is a durable data disk that survives across Sandbox lifetimes.
+// See docs/adr/0001-workspaces-are-a-data-disk-not-a-full-rootfs.md.
+type Workspace struct {
+	ID                string          `json:"id"`
+	APIKeyID          string          `json:"api_key_id"`
+	Name              string          `json:"name"`
+	Status            WorkspaceStatus `json:"status"`
+	VirtualSizeBytes  int64           `json:"virtual_size_bytes"`
+	TTLSeconds        int             `json:"ttl_seconds"`
+	DiskPath          string          `json:"-"`
+	AttachedSandboxID string          `json:"attached_sandbox_id,omitempty"`
+	RepairReason      string          `json:"repair_reason,omitempty"`
+	CreatedAt         time.Time       `json:"created_at"`
+	LastDetachedAt    time.Time       `json:"last_detached_at,omitzero"`
+	LastCleanDetach   bool            `json:"last_clean_detach"`
+}
+
 // APIKey represents an authentication key for API access.
 type APIKey struct {
 	ID        string    `json:"id"`

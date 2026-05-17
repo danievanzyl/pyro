@@ -27,6 +27,7 @@ import (
 	"github.com/danievanzyl/pyro/internal/observability"
 	"github.com/danievanzyl/pyro/internal/sandbox"
 	"github.com/danievanzyl/pyro/internal/store"
+	"github.com/danievanzyl/pyro/internal/workspace"
 )
 
 func main() {
@@ -53,6 +54,7 @@ func main() {
 		defaultMemMiB  = flag.Int("default-mem-mib", 256, "Default memory per sandbox (MiB)")
 		poolSize       = flag.Int("pool-size", 0, "Snapshot pool size per image (0 = disabled)")
 		snapshotDir    = flag.String("snapshot-dir", "/opt/pyro/snapshots", "Snapshot pool directory")
+		workspacesDir  = flag.String("workspaces-dir", "/opt/pyro/workspaces", "Workspace data-disk directory")
 	)
 	flag.Parse()
 
@@ -156,6 +158,18 @@ func main() {
 		log.Warn("ui embed not available", "err", err)
 	}
 
+	// Workspace manager (durable data-disk lifecycle). See
+	// docs/adr/0001-workspaces-are-a-data-disk-not-a-full-rootfs.md.
+	wsMgr, err := workspace.New(workspace.Config{
+		Store:     st,
+		Formatter: workspace.NewExt4Formatter(),
+		DataDir:   *workspacesDir,
+		Logger:    log,
+	})
+	if err != nil {
+		log.Warn("workspace manager init failed", "err", err)
+	}
+
 	// Event bus for SSE streaming.
 	eventBus := api.NewEventBus()
 
@@ -186,12 +200,13 @@ func main() {
 
 	// Start API server.
 	srv := api.NewServer(mgr, st, log, &api.ServerConfig{
-		Metrics:  metrics,
-		Quota:    quota,
-		ImageMgr: imgMgr,
-		UIFS:     uiFS,
-		EventBus: eventBus,
-		Pool:     pool,
+		Metrics:      metrics,
+		Quota:        quota,
+		ImageMgr:     imgMgr,
+		UIFS:         uiFS,
+		EventBus:     eventBus,
+		Pool:         pool,
+		WorkspaceMgr: wsMgr,
 	})
 	httpServer := &http.Server{
 		Addr:         *listenAddr,

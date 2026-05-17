@@ -32,6 +32,10 @@ func New(dbPath string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate audit: %w", err)
 	}
+	if err := s.migrateWorkspaces(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate workspaces: %w", err)
+	}
 	return s, nil
 }
 

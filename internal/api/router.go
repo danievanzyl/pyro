@@ -18,6 +18,7 @@ import (
 	"github.com/danievanzyl/pyro/internal/sandbox"
 	"github.com/danievanzyl/pyro/internal/sandbox/imagestate"
 	"github.com/danievanzyl/pyro/internal/store"
+	"github.com/danievanzyl/pyro/internal/workspace"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -47,26 +48,28 @@ func validateEnvKeys(env map[string]string) string {
 
 // ServerConfig holds optional dependencies for the API server.
 type ServerConfig struct {
-	Metrics  *observability.Metrics
-	Quota    *QuotaEnforcer
-	ImageMgr *sandbox.ImageManager
-	UIFS     fs.FS // embedded SvelteKit build
-	EventBus *EventBus
-	Pool     *sandbox.Pool
+	Metrics      *observability.Metrics
+	Quota        *QuotaEnforcer
+	ImageMgr     *sandbox.ImageManager
+	UIFS         fs.FS // embedded SvelteKit build
+	EventBus     *EventBus
+	Pool         *sandbox.Pool
+	WorkspaceMgr *workspace.Manager
 }
 
 // Server is the HTTP API server.
 type Server struct {
-	manager  *sandbox.Manager
-	store    *store.Store
-	log      *slog.Logger
-	router   chi.Router
-	metrics  *observability.Metrics
-	quota    *QuotaEnforcer
-	imageMgr *sandbox.ImageManager
-	uiFS     fs.FS
-	eventBus *EventBus
-	pool     *sandbox.Pool
+	manager      *sandbox.Manager
+	store        *store.Store
+	log          *slog.Logger
+	router       chi.Router
+	metrics      *observability.Metrics
+	quota        *QuotaEnforcer
+	imageMgr     *sandbox.ImageManager
+	uiFS         fs.FS
+	eventBus     *EventBus
+	pool         *sandbox.Pool
+	workspaceMgr *workspace.Manager
 }
 
 // NewServer creates an API server.
@@ -83,6 +86,7 @@ func NewServer(manager *sandbox.Manager, st *store.Store, log *slog.Logger, cfg 
 		s.uiFS = cfg.UIFS
 		s.eventBus = cfg.EventBus
 		s.pool = cfg.Pool
+		s.workspaceMgr = cfg.WorkspaceMgr
 	}
 	s.setupRoutes()
 	return s
@@ -118,6 +122,13 @@ func (s *Server) setupRoutes() {
 			r.Post("/sandboxes/{id}/exec", s.handleExecInSandbox)
 			r.Put("/sandboxes/{id}/files/*", s.handleFileWrite)
 			r.Get("/sandboxes/{id}/files/*", s.handleFileRead)
+
+			if s.workspaceMgr != nil {
+				r.Post("/workspaces", s.handleCreateWorkspace)
+				r.Get("/workspaces", s.handleListWorkspaces)
+				r.Get("/workspaces/{name_or_id}", s.handleGetWorkspace)
+				r.Delete("/workspaces/{name_or_id}", s.handleDeleteWorkspace)
+			}
 		})
 
 		// Authenticated image + audit + key routes.
@@ -174,6 +185,7 @@ type CreateSandboxRequest struct {
 	VCPU           int    `json:"vcpu,omitempty"`              // vCPU count (0 = image/server default)
 	MemMiB         int    `json:"mem_mib,omitempty"`           // memory in MiB (0 = image/server default)
 	ScratchSizeMiB int    `json:"scratch_size_mib,omitempty"`  // ephemeral scratch disk in MiB (0 = none)
+	Workspace      string `json:"workspace,omitempty"`         // Workspace name or UUID to attach as /workspace
 }
 
 func (s *Server) handleCreateSandbox(w http.ResponseWriter, r *http.Request) {
@@ -232,6 +244,52 @@ func (s *Server) handleCreateSandbox(w http.ResponseWriter, r *http.Request) {
 	ak := APIKeyFromContext(r.Context())
 	ttl := time.Duration(req.TTL) * time.Second
 
+	// Resolve Workspace early — fail fast before VM spawn if invalid/missing.
+	// Lock acquisition happens after the sandbox row exists so we can record
+	// the holding sandbox_id atomically. ADR-0001 covers why we keep the
+	// workspace separate from the rootfs.
+	var ws *store.Workspace
+	if req.Workspace != "" {
+		if s.workspaceMgr == nil {
+			writeWorkspaceError(w, http.StatusBadRequest,
+				"workspaces are not enabled on this server",
+				ActionFixInput, false, nil)
+			return
+		}
+		var err error
+		ws, err = s.workspaceMgr.Resolve(r.Context(), ak.ID, req.Workspace)
+		if err != nil {
+			s.log.Error("workspace resolve", "err", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+			return
+		}
+		if ws == nil {
+			writeWorkspaceError(w, http.StatusNotFound,
+				"workspace not found", ActionCreateNewWorkspace, true, nil)
+			return
+		}
+		switch ws.Status {
+		case store.WorkspaceStatusReady:
+			// proceed
+		case store.WorkspaceStatusAttached:
+			writeWorkspaceError(w, http.StatusConflict,
+				"workspace already attached to another sandbox",
+				ActionDetachOtherSandbox, false,
+				map[string]any{"holding_sandbox_id": ws.AttachedSandboxID})
+			return
+		case store.WorkspaceStatusNeedsRepair:
+			writeWorkspaceError(w, http.StatusConflict,
+				"workspace needs repair",
+				ActionRequestRepair, false, nil)
+			return
+		case store.WorkspaceStatusDeleting, store.WorkspaceStatusCreating:
+			writeWorkspaceError(w, http.StatusConflict,
+				"workspace not in attachable state",
+				ActionWait, false, nil)
+			return
+		}
+	}
+
 	// Quota check.
 	if s.quota != nil {
 		if err := s.quota.CheckCreateQuota(r.Context(), ak.ID, req.TTL); err != nil {
@@ -267,6 +325,29 @@ func (s *Server) handleCreateSandbox(w http.ResponseWriter, r *http.Request) {
 	// Record metrics.
 	if s.metrics != nil {
 		s.metrics.RecordSandboxCreated(r.Context(), image, time.Since(start))
+	}
+
+	// Acquire Workspace attach lock now that we have a sandbox ID. The
+	// physical drive-PATCH + in-VM mount is wired in a follow-up slice;
+	// this slice records the attach at the API surface so DELETE/list
+	// reflect it and concurrent attaches conflict correctly.
+	if ws != nil {
+		if err := s.workspaceMgr.AcquireAttach(r.Context(), ws.ID, sb.ID); err != nil {
+			// Roll back the sandbox so the caller can retry cleanly.
+			_ = s.manager.DestroySandbox(r.Context(), sb.ID)
+			var ce *workspace.AttachConflictError
+			if errors.As(err, &ce) {
+				writeWorkspaceError(w, http.StatusConflict,
+					"workspace already attached to another sandbox",
+					ActionDetachOtherSandbox, false,
+					map[string]any{"holding_sandbox_id": ce.HoldingSandboxID})
+				return
+			}
+			s.log.Error("workspace attach", "err", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+			return
+		}
+		s.publishEvent("workspace.attached", map[string]any{"id": ws.ID, "sandbox_id": sb.ID})
 	}
 
 	// Audit log + SSE event.
@@ -343,6 +424,21 @@ func (s *Server) handleDeleteSandbox(w http.ResponseWriter, r *http.Request) {
 		s.log.Error("destroy sandbox failed", "id", id, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to destroy sandbox"})
 		return
+	}
+
+	// Release any attached Workspace. Until the in-VM detach-ack path lands
+	// (slice 2), we treat host-side destroy as an unclean detach so the
+	// next attach runs preen-fsck once that path exists.
+	if s.workspaceMgr != nil {
+		if ws, _ := s.store.GetWorkspaceBySandbox(r.Context(), id); ws != nil {
+			if err := s.workspaceMgr.ReleaseAttach(r.Context(), ws.ID, false); err != nil {
+				s.log.Error("workspace release", "id", ws.ID, "err", err)
+			} else {
+				s.publishEvent("workspace.detached", map[string]any{
+					"id": ws.ID, "sandbox_id": id, "clean": false,
+				})
+			}
+		}
 	}
 
 	if s.metrics != nil {
