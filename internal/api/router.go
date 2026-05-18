@@ -342,10 +342,11 @@ func (s *Server) handleCreateSandbox(w http.ResponseWriter, r *http.Request) {
 		s.metrics.RecordSandboxCreated(r.Context(), image, time.Since(start))
 	}
 
-	// Acquire Workspace attach lock now that we have a sandbox ID. The
-	// physical drive-PATCH + in-VM mount is wired in a follow-up slice;
-	// this slice records the attach at the API surface so DELETE/list
-	// reflect it and concurrent attaches conflict correctly.
+	// Acquire Workspace attach lock now that we have a sandbox ID, then
+	// tell the in-VM agent to mount the data disk. Cold-boot path declares
+	// the drive as /dev/vdb in FC config (see internal/sandbox/fcapi.go);
+	// the vsock attach hands the agent the device + mount point so it can
+	// mount + read the beacon. ADR-0001 covers the two-disk split.
 	if ws != nil {
 		if err := s.workspaceMgr.AcquireAttach(r.Context(), ws.ID, sb.ID); err != nil {
 			// Roll back the sandbox so the caller can retry cleanly.
@@ -361,6 +362,28 @@ func (s *Server) handleCreateSandbox(w http.ResponseWriter, r *http.Request) {
 			s.log.Error("workspace attach", "err", err)
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 			return
+		}
+
+		result, err := s.manager.AttachWorkspaceInVM(r.Context(), sb.ID, "/dev/vdb", "/workspace", ws.ID)
+		if err != nil {
+			// VM-side mount failed — release the lock and tear down so the
+			// caller can retry. The disk file is left intact; lock release
+			// records this as an unclean detach (preen runs on next attach
+			// once slice 7 lands).
+			_ = s.workspaceMgr.ReleaseAttach(r.Context(), ws.ID, false)
+			_ = s.manager.DestroySandbox(r.Context(), sb.ID)
+			s.log.Error("attach workspace in vm", "id", ws.ID, "sandbox", sb.ID, "err", err)
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "attach workspace: " + err.Error()})
+			return
+		}
+		if result.CreatedMountpoint && s.metrics != nil {
+			s.metrics.RecordWorkspaceImageMissingMountpoint(r.Context(), image)
+		}
+		// Beacon mismatch is the slice-7 (#7) signal — log it for now so
+		// operators see file-shuffle bugs in dev without enforcing yet.
+		if result.BeaconWorkspaceID != "" && result.BeaconWorkspaceID != ws.ID {
+			s.log.Warn("workspace beacon id mismatch",
+				"expected", ws.ID, "got", result.BeaconWorkspaceID, "sandbox", sb.ID)
 		}
 		s.publishEvent("workspace.attached", map[string]any{"id": ws.ID, "sandbox_id": sb.ID})
 	}
@@ -435,24 +458,38 @@ func (s *Server) handleDeleteSandbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Best-effort in-VM detach BEFORE we kill the VM so the agent can
+	// umount cleanly. Failure is non-fatal — destroy still proceeds and
+	// the lock release records the detach as unclean. The full
+	// ack-with-timeout flow lands in slice 7 (#7).
+	var attachedWS *store.Workspace
+	cleanDetach := false
+	if s.workspaceMgr != nil {
+		attachedWS, _ = s.store.GetWorkspaceBySandbox(r.Context(), id)
+		if attachedWS != nil {
+			if err := s.manager.DetachWorkspaceInVM(r.Context(), id, "/workspace"); err != nil {
+				s.log.Warn("workspace detach in vm", "id", attachedWS.ID, "sandbox", id, "err", err)
+			} else {
+				cleanDetach = true
+			}
+		}
+	}
+
 	if err := s.manager.DestroySandbox(r.Context(), id); err != nil {
 		s.log.Error("destroy sandbox failed", "id", id, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to destroy sandbox"})
 		return
 	}
 
-	// Release any attached Workspace. Until the in-VM detach-ack path lands
-	// (slice 2), we treat host-side destroy as an unclean detach so the
-	// next attach runs preen-fsck once that path exists.
-	if s.workspaceMgr != nil {
-		if ws, _ := s.store.GetWorkspaceBySandbox(r.Context(), id); ws != nil {
-			if err := s.workspaceMgr.ReleaseAttach(r.Context(), ws.ID, false); err != nil {
-				s.log.Error("workspace release", "id", ws.ID, "err", err)
-			} else {
-				s.publishEvent("workspace.detached", map[string]any{
-					"id": ws.ID, "sandbox_id": id, "clean": false,
-				})
-			}
+	// Release the attach lock now that the VM is gone. `cleanDetach` is
+	// recorded so slice 7's preen-on-unclean path has the signal it needs.
+	if attachedWS != nil {
+		if err := s.workspaceMgr.ReleaseAttach(r.Context(), attachedWS.ID, cleanDetach); err != nil {
+			s.log.Error("workspace release", "id", attachedWS.ID, "err", err)
+		} else {
+			s.publishEvent("workspace.detached", map[string]any{
+				"id": attachedWS.ID, "sandbox_id": id, "clean": cleanDetach,
+			})
 		}
 	}
 

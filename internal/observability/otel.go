@@ -57,6 +57,11 @@ type Metrics struct {
 	PoolReplenish        otelmetric.Int64Counter
 	APIRequests          otelmetric.Int64Counter
 	APIRequestDur        otelmetric.Float64Histogram
+	// WorkspaceImageMissingMountpoint increments when the in-VM agent had to
+	// mkdir /workspace because the image didn't bake the directory in. Once
+	// this is consistently zero across all images we can drop the agent-side
+	// fallback (tracked in TODOS.md).
+	WorkspaceImageMissingMountpoint otelmetric.Int64Counter
 }
 
 // Setup initializes OTEL metrics and returns a Metrics instance + shutdown func.
@@ -199,7 +204,22 @@ func createMetrics(meter otelmetric.Meter) (*Metrics, error) {
 		return nil, err
 	}
 
+	m.WorkspaceImageMissingMountpoint, err = meter.Int64Counter(
+		"pyro_workspace_image_missing_mountpoint_total",
+		otelmetric.WithDescription("Times the agent had to mkdir /workspace because the image lacked it"))
+	if err != nil {
+		return nil, err
+	}
+
 	return m, nil
+}
+
+// RecordWorkspaceImageMissingMountpoint increments the per-image counter
+// that drives the eventual fallback-removal decision (see TODOS.md).
+func (m *Metrics) RecordWorkspaceImageMissingMountpoint(ctx context.Context, image string) {
+	m.WorkspaceImageMissingMountpoint.Add(ctx, 1, otelmetric.WithAttributes(
+		attribute.String("image", image),
+	))
 }
 
 // RecordCreatePhase records timing for a specific sandbox creation phase.

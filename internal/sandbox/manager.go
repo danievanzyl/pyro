@@ -391,6 +391,109 @@ func (m *Manager) ExecInSandbox(ctx context.Context, id string, req *protocol.Ex
 	return execResp, nil
 }
 
+// AttachWorkspaceResult reports what happened inside the VM when the
+// workspace drive was mounted.
+type AttachWorkspaceResult struct {
+	BeaconWorkspaceID string
+	CreatedMountpoint bool
+}
+
+// AttachWorkspaceInVM tells the in-VM agent to mount the workspace drive
+// (declared as /dev/vdb in the FC config) at /workspace and ack the on-disk
+// beacon. ADR-0001 covers why the workspace is a separate virtio-blk device.
+func (m *Manager) AttachWorkspaceInVM(ctx context.Context, sandboxID, device, mountPoint, expectedWorkspaceID string) (*AttachWorkspaceResult, error) {
+	m.mu.RLock()
+	handle, ok := m.active[sandboxID]
+	m.mu.RUnlock()
+	if !ok {
+		return nil, fmt.Errorf("sandbox %s not in active set", sandboxID)
+	}
+
+	conn, err := m.dialVsock(handle.sandbox.VsockCID, m.cfg.VsockAgentPort)
+	if err != nil {
+		return nil, fmt.Errorf("dial vsock: %w", err)
+	}
+	defer conn.Close()
+	if deadline, ok := ctx.Deadline(); ok {
+		conn.SetDeadline(deadline)
+	} else {
+		conn.SetDeadline(time.Now().Add(15 * time.Second))
+	}
+
+	env := &protocol.Envelope{
+		Type: protocol.TypeAttachWorkspaceRequest,
+		Payload: &protocol.AttachWorkspaceRequest{
+			Device:              device,
+			MountPoint:          mountPoint,
+			ExpectedWorkspaceID: expectedWorkspaceID,
+		},
+	}
+	if err := protocol.WriteMessage(conn, env); err != nil {
+		return nil, fmt.Errorf("send attach: %w", err)
+	}
+	resp, err := protocol.ReadMessage(conn)
+	if err != nil {
+		return nil, fmt.Errorf("read attach response: %w", err)
+	}
+	if resp.Type == protocol.TypeError {
+		errResp, _ := protocol.DecodePayload[protocol.ErrorResponse](resp)
+		if errResp != nil {
+			return nil, fmt.Errorf("agent attach error: %s", errResp.Message)
+		}
+		return nil, fmt.Errorf("agent returned error")
+	}
+	out, err := protocol.DecodePayload[protocol.AttachWorkspaceResponse](resp)
+	if err != nil {
+		return nil, fmt.Errorf("decode attach response: %w", err)
+	}
+	return &AttachWorkspaceResult{
+		BeaconWorkspaceID: out.BeaconWorkspaceID,
+		CreatedMountpoint: out.CreatedMountpoint,
+	}, nil
+}
+
+// DetachWorkspaceInVM tells the in-VM agent to unmount the workspace.
+// Slice 7 (issue #7) upgrades this to the ack-with-timeout sequence.
+func (m *Manager) DetachWorkspaceInVM(ctx context.Context, sandboxID, mountPoint string) error {
+	m.mu.RLock()
+	handle, ok := m.active[sandboxID]
+	m.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("sandbox %s not in active set", sandboxID)
+	}
+
+	conn, err := m.dialVsock(handle.sandbox.VsockCID, m.cfg.VsockAgentPort)
+	if err != nil {
+		return fmt.Errorf("dial vsock: %w", err)
+	}
+	defer conn.Close()
+	if deadline, ok := ctx.Deadline(); ok {
+		conn.SetDeadline(deadline)
+	} else {
+		conn.SetDeadline(time.Now().Add(15 * time.Second))
+	}
+
+	env := &protocol.Envelope{
+		Type:    protocol.TypeDetachWorkspaceRequest,
+		Payload: &protocol.DetachWorkspaceRequest{MountPoint: mountPoint},
+	}
+	if err := protocol.WriteMessage(conn, env); err != nil {
+		return fmt.Errorf("send detach: %w", err)
+	}
+	resp, err := protocol.ReadMessage(conn)
+	if err != nil {
+		return fmt.Errorf("read detach response: %w", err)
+	}
+	if resp.Type == protocol.TypeError {
+		errResp, _ := protocol.DecodePayload[protocol.ErrorResponse](resp)
+		if errResp != nil {
+			return fmt.Errorf("agent detach error: %s", errResp.Message)
+		}
+		return fmt.Errorf("agent returned error")
+	}
+	return nil
+}
+
 // DestroySandbox kills a VM and cleans up all resources.
 func (m *Manager) DestroySandbox(ctx context.Context, id string) error {
 	m.mu.Lock()

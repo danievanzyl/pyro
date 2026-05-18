@@ -31,6 +31,10 @@ const (
 	TypeFileWriteResponse MessageType = "file_write_response"
 	TypeFileReadRequest   MessageType = "file_read_request"
 	TypeFileReadResponse  MessageType = "file_read_response"
+	TypeAttachWorkspaceRequest  MessageType = "attach_workspace_request"
+	TypeAttachWorkspaceResponse MessageType = "attach_workspace_response"
+	TypeDetachWorkspaceRequest  MessageType = "detach_workspace_request"
+	TypeDetachWorkspaceResponse MessageType = "detach_workspace_response"
 	TypeError             MessageType = "error"
 )
 
@@ -92,3 +96,36 @@ type FileReadResponse struct {
 type ErrorResponse struct {
 	Message string `json:"message"`
 }
+
+// AttachWorkspaceRequest asks the agent to mount the workspace data disk.
+//
+// Host populates Device (e.g. "/dev/vdb") and MountPoint ("/workspace").
+// ExpectedWorkspaceID is the ID the host believes is on the disk; the agent
+// reads the beacon at MountPoint/.pyro/workspace.json and ack's whatever ID
+// it finds so the host can detect file-shuffle mismatches.
+type AttachWorkspaceRequest struct {
+	Device              string `json:"device"`
+	MountPoint          string `json:"mount_point"`
+	ExpectedWorkspaceID string `json:"expected_workspace_id"`
+}
+
+// AttachWorkspaceResponse acks a successful mount.
+//
+// BeaconWorkspaceID is whatever the on-disk beacon claims — empty if the
+// beacon was missing/unreadable. CreatedMountpoint signals the agent had to
+// mkdir the mount point because the image didn't bake it in; host increments
+// pyro_workspace_image_missing_mountpoint_total when set.
+type AttachWorkspaceResponse struct {
+	BeaconWorkspaceID string `json:"beacon_workspace_id"`
+	CreatedMountpoint bool   `json:"created_mountpoint"`
+}
+
+// DetachWorkspaceRequest asks the agent to unmount the workspace.
+//
+// MountPoint is the path to unmount (e.g. "/workspace").
+type DetachWorkspaceRequest struct {
+	MountPoint string `json:"mount_point"`
+}
+
+// DetachWorkspaceResponse acks a successful unmount.
+type DetachWorkspaceResponse struct{}

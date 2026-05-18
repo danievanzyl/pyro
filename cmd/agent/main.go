@@ -135,6 +135,10 @@ func handleConnection(conn net.Conn, log *slog.Logger) {
 		handleFileWrite(conn, msg, log)
 	case protocol.TypeFileReadRequest:
 		handleFileRead(conn, msg, log)
+	case protocol.TypeAttachWorkspaceRequest:
+		handleAttachWorkspace(conn, msg, log)
+	case protocol.TypeDetachWorkspaceRequest:
+		handleDetachWorkspace(conn, msg, log)
 	default:
 		sendError(conn, fmt.Sprintf("unknown message type: %s", msg.Type))
 	}
