@@ -73,17 +73,37 @@ func TestMergeEnv_EmptyReq(t *testing.T) {
 
 func TestResolveCwd(t *testing.T) {
 	img := &ImageConfig{WorkDir: "/app"}
-	if c := ResolveCwd(img, ""); c != "/app" {
+	if c := ResolveCwd(img, "", ""); c != "/app" {
 		t.Errorf("image default not used, got %q", c)
 	}
-	if c := ResolveCwd(img, "/tmp"); c != "/tmp" {
+	if c := ResolveCwd(img, "/tmp", ""); c != "/tmp" {
 		t.Errorf("request override failed, got %q", c)
 	}
-	if c := ResolveCwd(nil, ""); c != "" {
+	if c := ResolveCwd(nil, "", ""); c != "" {
 		t.Errorf("nil image should return empty, got %q", c)
 	}
-	if c := ResolveCwd(&ImageConfig{}, ""); c != "" {
+	if c := ResolveCwd(&ImageConfig{}, "", ""); c != "" {
 		t.Errorf("empty image should return empty, got %q", c)
+	}
+}
+
+func TestResolveCwd_WorkspaceMountOverridesImageWorkDir(t *testing.T) {
+	img := &ImageConfig{WorkDir: "/app"}
+	// Workspace attached but no explicit reqCwd: workspace mount wins over image WorkDir.
+	if c := ResolveCwd(img, "", "/workspace"); c != "/workspace" {
+		t.Errorf("workspace mount should beat image WorkDir, got %q", c)
+	}
+	// Explicit reqCwd still wins over workspace mount.
+	if c := ResolveCwd(img, "/tmp", "/workspace"); c != "/tmp" {
+		t.Errorf("reqCwd should beat workspace mount, got %q", c)
+	}
+	// Workspace mount used when image has no WorkDir.
+	if c := ResolveCwd(&ImageConfig{}, "", "/workspace"); c != "/workspace" {
+		t.Errorf("workspace mount should be used when image has no WorkDir, got %q", c)
+	}
+	// Nil image + workspace mount.
+	if c := ResolveCwd(nil, "", "/workspace"); c != "/workspace" {
+		t.Errorf("workspace mount should work with nil image, got %q", c)
 	}
 }
 

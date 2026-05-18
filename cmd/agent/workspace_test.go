@@ -303,3 +303,90 @@ func TestEnsureMountpoint_FileBlocksMkdir(t *testing.T) {
 type errStub string
 
 func (e errStub) Error() string { return string(e) }
+
+// resetWorkspaceState wipes the attached-workspace state between tests so
+// state leaks from one test can't influence another.
+func resetWorkspaceState(t *testing.T) {
+	t.Helper()
+	prev := currentWorkspaceMount()
+	setAttachedWorkspace("")
+	t.Cleanup(func() { setAttachedWorkspace(prev) })
+}
+
+func TestAttachWorkspace_SetsAttachedMount(t *testing.T) {
+	resetWorkspaceState(t)
+	mountDir := t.TempDir()
+
+	stub := &stubMounts{
+		onMount: func(_, mp string) error {
+			data, _ := json.Marshal(map[string]any{"workspace_id": "ws-mount"})
+			_ = os.MkdirAll(filepath.Join(mp, ".pyro"), 0o755)
+			return os.WriteFile(filepath.Join(mp, beaconRelativePath), data, 0o644)
+		},
+	}
+	withStubMounts(t, stub)
+
+	if got := currentWorkspaceMount(); got != "" {
+		t.Fatalf("pre-attach mount = %q, want empty", got)
+	}
+
+	driveConn(t, handleAttachWorkspace, &protocol.Envelope{
+		Type: protocol.TypeAttachWorkspaceRequest,
+		Payload: &protocol.AttachWorkspaceRequest{
+			Device: "/dev/vdb", MountPoint: mountDir, ExpectedWorkspaceID: "ws-mount",
+		},
+	})
+
+	if got := currentWorkspaceMount(); got != mountDir {
+		t.Errorf("post-attach mount = %q, want %q", got, mountDir)
+	}
+}
+
+func TestAttachWorkspace_MountFailLeavesStateEmpty(t *testing.T) {
+	resetWorkspaceState(t)
+	stub := &stubMounts{mountErr: errStub("mount kaboom")}
+	withStubMounts(t, stub)
+
+	driveConn(t, handleAttachWorkspace, &protocol.Envelope{
+		Type: protocol.TypeAttachWorkspaceRequest,
+		Payload: &protocol.AttachWorkspaceRequest{
+			Device: "/dev/vdb", MountPoint: t.TempDir(), ExpectedWorkspaceID: "ws",
+		},
+	})
+
+	if got := currentWorkspaceMount(); got != "" {
+		t.Errorf("mount failed yet state = %q, want empty (no flip on failure)", got)
+	}
+}
+
+func TestDetachWorkspace_ClearsAttachedMount(t *testing.T) {
+	resetWorkspaceState(t)
+	setAttachedWorkspace("/workspace")
+	stub := &stubMounts{}
+	withStubMounts(t, stub)
+
+	driveConn(t, handleDetachWorkspace, &protocol.Envelope{
+		Type:    protocol.TypeDetachWorkspaceRequest,
+		Payload: &protocol.DetachWorkspaceRequest{MountPoint: "/workspace"},
+	})
+
+	if got := currentWorkspaceMount(); got != "" {
+		t.Errorf("post-detach mount = %q, want empty", got)
+	}
+}
+
+func TestDetachWorkspace_UmountFailLeavesStateIntact(t *testing.T) {
+	resetWorkspaceState(t)
+	setAttachedWorkspace("/workspace")
+	stub := &stubMounts{umountErr: errStub("EBUSY")}
+	withStubMounts(t, stub)
+
+	driveConn(t, handleDetachWorkspace, &protocol.Envelope{
+		Type:    protocol.TypeDetachWorkspaceRequest,
+		Payload: &protocol.DetachWorkspaceRequest{MountPoint: "/workspace"},
+	})
+
+	if got := currentWorkspaceMount(); got != "/workspace" {
+		t.Errorf("umount failed yet state cleared: got %q, want /workspace", got)
+	}
+}

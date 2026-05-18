@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/danievanzyl/pyro/internal/protocol"
 )
@@ -23,6 +24,26 @@ var (
 	mountWorkspace   = mountWorkspacePlatform
 	unmountWorkspace = unmountWorkspacePlatform
 )
+
+// attachedWorkspaceState tracks the mount point of an attached Workspace, if
+// any. handleExec reads it to default cwd to /workspace per PRD #5; attach/
+// detach handlers update it.
+var attachedWorkspaceState struct {
+	sync.RWMutex
+	mountPoint string
+}
+
+func setAttachedWorkspace(mp string) {
+	attachedWorkspaceState.Lock()
+	attachedWorkspaceState.mountPoint = mp
+	attachedWorkspaceState.Unlock()
+}
+
+func currentWorkspaceMount() string {
+	attachedWorkspaceState.RLock()
+	defer attachedWorkspaceState.RUnlock()
+	return attachedWorkspaceState.mountPoint
+}
 
 // handleAttachWorkspace mounts the workspace data disk at the requested mount
 // point, reads the beacon, and acks the embedded workspace_id so the host can
@@ -57,6 +78,8 @@ func handleAttachWorkspace(conn net.Conn, msg *protocol.Envelope, log *slog.Logg
 
 	beaconID := readBeaconID(filepath.Join(req.MountPoint, beaconRelativePath))
 
+	setAttachedWorkspace(req.MountPoint)
+
 	resp := &protocol.Envelope{
 		Type: protocol.TypeAttachWorkspaceResponse,
 		Payload: &protocol.AttachWorkspaceResponse{
@@ -90,6 +113,8 @@ func handleDetachWorkspace(conn net.Conn, msg *protocol.Envelope, log *slog.Logg
 		sendError(conn, fmt.Sprintf("unmount workspace: %v", err))
 		return
 	}
+
+	setAttachedWorkspace("")
 
 	resp := &protocol.Envelope{
 		Type:    protocol.TypeDetachWorkspaceResponse,
