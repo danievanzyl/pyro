@@ -4,6 +4,7 @@ import {
   QuotaError,
   SandboxNotFoundError,
   ServerError,
+  workspaceErrorFromResponse,
 } from "./errors.js";
 import {
   ImagesNamespace,
@@ -17,8 +18,8 @@ import type {
   CreateSandboxOptions,
   ImageInfo,
   PyroConfig,
-  SandboxInfo,
 } from "./types.js";
+import { WorkspacesNamespace } from "./workspaces.js";
 
 class SandboxNamespace {
   private client: Pyro;
@@ -35,12 +36,14 @@ class SandboxNamespace {
     if (options?.vcpu && options.vcpu > 0) body.vcpu = options.vcpu;
     if (options?.memMib && options.memMib > 0) body.mem_mib = options.memMib;
     if (options?.scratchSizeMib && options.scratchSizeMib > 0) body.scratch_size_mib = options.scratchSizeMib;
+    if (options?.workspace !== undefined) body.workspace = options.workspace;
 
-    const data = await this.client.request<Record<string, unknown>>(
-      "POST",
-      "/sandboxes",
-      body,
-    );
+    // Workspace-attach errors carry the ADR-0002 envelope; route them through
+    // the workspace classifier so callers can catch typed exceptions. Calls
+    // without a workspace= keep the original error path (no behavior change
+    // for existing users).
+    const hasWorkspace = options?.workspace !== undefined;
+    const data = await this.client.requestSandboxCreate(body, hasWorkspace);
     return new Sandbox(this.client, parseSandboxInfo(data));
   }
 
@@ -83,6 +86,7 @@ export class Pyro {
   readonly baseUrl: string;
   readonly sandbox: SandboxNamespace;
   readonly images: ImagesNamespace;
+  readonly workspaces: WorkspacesNamespace;
   private apiKey: string;
   private timeout: number;
 
@@ -97,6 +101,7 @@ export class Pyro {
     this.timeout = config?.timeout ?? 30_000;
     this.sandbox = new SandboxNamespace(this);
     this.images = new ImagesNamespace(this);
+    this.workspaces = new WorkspacesNamespace(this);
   }
 
   /** @internal */
@@ -132,6 +137,32 @@ export class Pyro {
     this.checkResponse(resp);
     if (resp.status === 204) return undefined as T;
     return resp.json() as Promise<T>;
+  }
+
+  /** @internal — POST /sandboxes with optional workspace-aware error routing.
+   *
+   * When `routeWorkspaceErrors` is true (i.e. caller passed `workspace=`),
+   * 4xx responses are decoded via the ADR-0002 envelope and surface as
+   * typed `WorkspaceError` subclasses. Otherwise the shared mapping is used.
+   */
+  async requestSandboxCreate(
+    body: Record<string, unknown>,
+    routeWorkspaceErrors: boolean,
+  ): Promise<Record<string, unknown>> {
+    const url = `${this.baseUrl}/api/sandboxes`;
+    const resp = await fetch(url, {
+      method: "POST",
+      headers: this.headers(),
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(this.timeout),
+    });
+    if (!resp.ok) {
+      if (routeWorkspaceErrors) {
+        throw await workspaceErrorFromResponse(resp);
+      }
+      this.checkResponse(resp);
+    }
+    return resp.json() as Promise<Record<string, unknown>>;
   }
 
   /** @internal */

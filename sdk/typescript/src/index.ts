@@ -1,6 +1,7 @@
 export { Pyro } from "./client.js";
 export { Sandbox } from "./sandbox.js";
 export { PullOperation, ImagesNamespace } from "./images.js";
+export { WorkspacesNamespace } from "./workspaces.js";
 export {
   PyroError,
   AuthError,
@@ -15,6 +16,13 @@ export {
   ImageRegistrationError,
   ImageConflictError,
   ImageTooLargeError,
+  NextAction,
+  WorkspaceError,
+  WorkspaceNotFoundError,
+  WorkspaceConflictError,
+  WorkspaceNeedsRepairError,
+  WorkspaceUnrecoverableError,
+  WorkspaceQuotaError,
 } from "./errors.js";
 export type {
   ExecResult,
@@ -26,4 +34,7 @@ export type {
   CreateImageOptions,
   CreateAndWaitImageOptions,
   EnsureImageOptions,
+  Workspace,
+  CreateWorkspaceOptions,
+  ListWorkspacesOptions,
 } from "./types.js";
