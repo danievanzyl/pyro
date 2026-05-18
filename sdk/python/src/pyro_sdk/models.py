@@ -96,3 +96,43 @@ class ImageInfo:
     @property
     def is_terminal(self) -> bool:
         return self.status in ("ready", "failed")
+
+
+@dataclass
+class WorkspaceInfo:
+    """Durable Workspace metadata from the Pyro workspaces API.
+
+    Mirrors ``internal/store.Workspace``. Omitted fields fall back to
+    dataclass defaults so in-flight or partially-populated rows decode
+    cleanly.
+    """
+
+    id: str
+    name: str
+    status: str
+    virtual_size_bytes: int = 0
+    ttl_seconds: int = 0
+    api_key_id: str = ""
+    attached_sandbox_id: str = ""
+    repair_reason: str = ""
+    created_at: str = ""
+    last_detached_at: str = ""
+    last_clean_detach: bool = False
+    allocated_bytes: int = 0
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> WorkspaceInfo:
+        return cls(
+            id=data.get("id", ""),
+            name=data.get("name", ""),
+            status=data.get("status", ""),
+            virtual_size_bytes=data.get("virtual_size_bytes", 0),
+            ttl_seconds=data.get("ttl_seconds", 0),
+            api_key_id=data.get("api_key_id", ""),
+            attached_sandbox_id=data.get("attached_sandbox_id", ""),
+            repair_reason=data.get("repair_reason", ""),
+            created_at=data.get("created_at", ""),
+            last_detached_at=data.get("last_detached_at", ""),
+            last_clean_detach=data.get("last_clean_detach", False),
+            allocated_bytes=data.get("allocated_bytes", 0),
+        )
