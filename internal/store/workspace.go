@@ -105,6 +105,44 @@ func (s *Store) UpdateWorkspaceStatus(ctx context.Context, id string, status Wor
 	return nil
 }
 
+// ResetLastCleanDetach sets the last_clean_detach flag. Used by the repair
+// flow (issue #7): a successful FsckRepair counts as a "we know the disk is
+// clean" event, so the next attach can skip preen.
+func (s *Store) ResetLastCleanDetach(ctx context.Context, id string, clean bool) error {
+	v := 0
+	if clean {
+		v = 1
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE workspaces SET last_clean_detach = ? WHERE id = ?`, v, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return fmt.Errorf("workspace %s not found", id)
+	}
+	return nil
+}
+
+// SetWorkspaceRepairState atomically updates status + repair_reason. Used by
+// the safety state machine (issue #7) to transition into needs_repair, back
+// to ready after a successful repair, or to overwrite repair_reason with
+// repair_failed:… after a failed repair attempt.
+func (s *Store) SetWorkspaceRepairState(ctx context.Context, id string, status WorkspaceStatus, reason string) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE workspaces SET status = ?, repair_reason = ? WHERE id = ?`,
+		status, reason, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return fmt.Errorf("workspace %s not found", id)
+	}
+	return nil
+}
+
 // DeleteWorkspace removes a workspace row.
 func (s *Store) DeleteWorkspace(ctx context.Context, id string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM workspaces WHERE id = ?`, id)

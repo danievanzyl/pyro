@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -137,6 +138,7 @@ func (s *Server) setupRoutes() {
 				r.Post("/workspaces", s.handleCreateWorkspace)
 				r.Get("/workspaces", s.handleListWorkspaces)
 				r.Get("/workspaces/{name_or_id}", s.handleGetWorkspace)
+				r.Patch("/workspaces/{name_or_id}", s.handlePatchWorkspace)
 				r.Delete("/workspaces/{name_or_id}", s.handleDeleteWorkspace)
 			}
 		})
@@ -288,6 +290,18 @@ func (s *Server) handleCreateSandbox(w http.ResponseWriter, r *http.Request) {
 				map[string]any{"holding_sandbox_id": ws.AttachedSandboxID})
 			return
 		case store.WorkspaceStatusNeedsRepair:
+			// ADR-0002: distinguish "first time we hit this" from "we already
+			// tried to repair and the disk is unrecoverable". The PATCH
+			// request_repair path tags repair_reason with RepairFailedPrefix
+			// after a failed FsckRepair; we flip the envelope to terminal+
+			// create_new_workspace in that case so agents don't loop on
+			// PATCH repair forever.
+			if workspace.IsRepairFailed(ws.RepairReason) {
+				writeWorkspaceError(w, http.StatusConflict,
+					"workspace is unrecoverable; create a new one",
+					ActionCreateNewWorkspace, true, nil)
+				return
+			}
 			writeWorkspaceError(w, http.StatusConflict,
 				"workspace needs repair",
 				ActionRequestRepair, false, nil)
@@ -296,6 +310,23 @@ func (s *Server) handleCreateSandbox(w http.ResponseWriter, r *http.Request) {
 			writeWorkspaceError(w, http.StatusConflict,
 				"workspace not in attachable state",
 				ActionWait, false, nil)
+			return
+		}
+
+		// Pre-attach safety check (issue #7): if the previous detach was
+		// unclean, run FsckPreen now — before the VM spawns and locks the
+		// disk file. Preen refusal flips the workspace to needs_repair and
+		// returns the request_repair envelope; the VM never spawns. Errors
+		// other than the structured refusal are surfaced as 500.
+		if err := s.workspaceMgr.PrepareAttach(r.Context(), ws.ID); err != nil {
+			if errors.Is(err, workspace.ErrPreenRefused) {
+				writeWorkspaceError(w, http.StatusConflict,
+					"workspace needs repair",
+					ActionRequestRepair, false, nil)
+				return
+			}
+			s.log.Error("prepare attach", "id", ws.ID, "err", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 			return
 		}
 	}
@@ -379,11 +410,32 @@ func (s *Server) handleCreateSandbox(w http.ResponseWriter, r *http.Request) {
 		if result.CreatedMountpoint && s.metrics != nil {
 			s.metrics.RecordWorkspaceImageMissingMountpoint(r.Context(), image)
 		}
-		// Beacon mismatch is the slice-7 (#7) signal — log it for now so
-		// operators see file-shuffle bugs in dev without enforcing yet.
+		// Beacon identity check (issue #7): the agent reads
+		// /workspace/.pyro/workspace.json and acks the embedded workspace_id.
+		// A mismatch means the host's disk file was swapped with another
+		// Workspace's (file-shuffle, restore bug, manual fiddling). We
+		// transition to needs_repair with identity_mismatch, tear the
+		// sandbox down, and surface request_repair. The agent does NOT
+		// write to the disk before this check — its only operation was
+		// reading the beacon.
 		if result.BeaconWorkspaceID != "" && result.BeaconWorkspaceID != ws.ID {
 			s.log.Warn("workspace beacon id mismatch",
 				"expected", ws.ID, "got", result.BeaconWorkspaceID, "sandbox", sb.ID)
+			// Best-effort unmount before tearing down the VM.
+			_ = s.manager.DetachWorkspaceInVM(r.Context(), sb.ID, "/workspace")
+			_ = s.workspaceMgr.ReleaseAttach(r.Context(), ws.ID, false)
+			if mrErr := s.workspaceMgr.MarkNeedsRepair(r.Context(), ws.ID, workspace.RepairReasonIdentityMismatch); mrErr != nil {
+				s.log.Error("mark needs_repair identity_mismatch", "id", ws.ID, "err", mrErr)
+			}
+			_ = s.manager.DestroySandbox(r.Context(), sb.ID)
+			s.publishEvent("workspace.needs_repair", map[string]any{
+				"id": ws.ID, "reason": workspace.RepairReasonIdentityMismatch,
+			})
+			writeWorkspaceError(w, http.StatusConflict,
+				"workspace identity mismatch",
+				ActionRequestRepair, false,
+				map[string]any{"reason": workspace.RepairReasonIdentityMismatch})
+			return
 		}
 		s.publishEvent("workspace.attached", map[string]any{"id": ws.ID, "sandbox_id": sb.ID})
 	}
@@ -437,8 +489,44 @@ func (s *Server) handleGetSandbox(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, sb)
 }
 
+// defaultUnmountTimeout is the slice-7 default for the workspace detach ack
+// deadline. Callers can override per request via ?unmount_timeout=, bounded
+// by maxUnmountTimeout. See issue #7 acceptance criteria.
+const (
+	defaultUnmountTimeout = 3 * time.Second
+	maxUnmountTimeout     = 30 * time.Second
+)
+
+// parseUnmountTimeout reads ?unmount_timeout=Xs (Go duration string) and
+// validates against [1ms, maxUnmountTimeout]. Empty string returns the
+// default. Returns (0, false, _) on invalid input so the caller can emit the
+// fix_input envelope.
+func parseUnmountTimeout(raw string) (time.Duration, bool, error) {
+	if raw == "" {
+		return defaultUnmountTimeout, true, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, false, err
+	}
+	if d <= 0 || d > maxUnmountTimeout {
+		return 0, false, fmt.Errorf("unmount_timeout must be in (0s, %s]", maxUnmountTimeout)
+	}
+	return d, true, nil
+}
+
 func (s *Server) handleDeleteSandbox(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
+
+	// Parse unmount_timeout up-front so an invalid value returns 400 before
+	// we touch the manager / VM.
+	unmountTimeout, ok, err := parseUnmountTimeout(r.URL.Query().Get("unmount_timeout"))
+	if !ok {
+		writeWorkspaceError(w, http.StatusBadRequest,
+			"invalid unmount_timeout: "+err.Error(),
+			ActionFixInput, false, nil)
+		return
+	}
 
 	// Check existence and ownership.
 	sb, err := s.store.GetSandbox(r.Context(), id)
@@ -458,20 +546,22 @@ func (s *Server) handleDeleteSandbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Best-effort in-VM detach BEFORE we kill the VM so the agent can
-	// umount cleanly. Failure is non-fatal — destroy still proceeds and
-	// the lock release records the detach as unclean. The full
-	// ack-with-timeout flow lands in slice 7 (#7).
+	// In-VM detach BEFORE we kill the VM so the agent can sync + umount
+	// cleanly. We bound the wait by unmountTimeout so a hung agent doesn't
+	// stall the destroy path forever. Timeout → cleanDetach=false; the next
+	// attach will run FsckPreen.
 	var attachedWS *store.Workspace
 	cleanDetach := false
 	if s.workspaceMgr != nil {
 		attachedWS, _ = s.store.GetWorkspaceBySandbox(r.Context(), id)
 		if attachedWS != nil {
-			if err := s.manager.DetachWorkspaceInVM(r.Context(), id, "/workspace"); err != nil {
+			detachCtx, cancel := context.WithTimeout(r.Context(), unmountTimeout)
+			if err := s.manager.DetachWorkspaceInVM(detachCtx, id, "/workspace"); err != nil {
 				s.log.Warn("workspace detach in vm", "id", attachedWS.ID, "sandbox", id, "err", err)
 			} else {
 				cleanDetach = true
 			}
+			cancel()
 		}
 	}
 

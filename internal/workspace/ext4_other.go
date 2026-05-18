@@ -22,3 +22,11 @@ func (f *Ext4Formatter) Format(path string, sizeBytes int64, beacon []byte) erro
 func (f *Ext4Formatter) AllocatedBytes(path string) (int64, error) {
 	return 0, ErrUnsupportedPlatform
 }
+
+func (f *Ext4Formatter) FsckPreen(path string) (FsckResult, error) {
+	return FsckResult{}, ErrUnsupportedPlatform
+}
+
+func (f *Ext4Formatter) FsckRepair(path string) (FsckResult, error) {
+	return FsckResult{}, ErrUnsupportedPlatform
+}

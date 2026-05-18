@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 
 	"github.com/danievanzyl/pyro/internal/protocol"
 )
@@ -17,12 +18,24 @@ import (
 // identity beacon JSON is written at format time (workspace.Beacon).
 const beaconRelativePath = ".pyro/workspace.json"
 
-// mountWorkspace and unmountWorkspace are indirected so tests can inject
-// fakes on platforms (darwin) where the real syscalls don't exist. Real
-// impls live in workspace_linux.go.
+// mountWorkspace, unmountWorkspace, syncFs, and fuserKill are indirected so
+// tests can inject fakes on platforms (darwin) where the real syscalls don't
+// exist. Real impls live in workspace_linux.go / workspace_other.go.
+//
+// detachSequence is the public testing seam — see handleDetachWorkspace.
 var (
 	mountWorkspace   = mountWorkspacePlatform
 	unmountWorkspace = unmountWorkspacePlatform
+
+	// syncFs flushes pending writes before unmount. Linux: syscall.Sync().
+	// Darwin: no-op. Tests can override.
+	syncFs = syncFsPlatform
+
+	// fuserKill kills processes holding open files under mountPoint. Used
+	// on EBUSY to recover before the second umount attempt. Linux: invokes
+	// `fuser -km` via exec. Darwin: returns nil (no-op). Errors are
+	// non-fatal — they're logged and the retry still runs.
+	fuserKill = fuserKillPlatform
 )
 
 // attachedWorkspaceState tracks the mount point of an attached Workspace, if
@@ -92,10 +105,11 @@ func handleAttachWorkspace(conn net.Conn, msg *protocol.Envelope, log *slog.Logg
 	}
 }
 
-// handleDetachWorkspace unmounts the workspace data disk.
+// handleDetachWorkspace unmounts the workspace data disk via detachSequence.
 //
-// Slice 6b uses plain umount; the sync + fstrim + EBUSY-retry sequence lands
-// in slice 7 (issue #7).
+// Slice 7 (issue #7) upgrades the plain umount to: sync → umount → on EBUSY
+// fuser -km + retry-once. Ack is only sent on a successful umount; on retry
+// failure no ack is written so the host treats it as unclean and SIGKILLs.
 func handleDetachWorkspace(conn net.Conn, msg *protocol.Envelope, log *slog.Logger) {
 	req, err := protocol.DecodePayload[protocol.DetachWorkspaceRequest](msg)
 	if err != nil {
@@ -109,7 +123,7 @@ func handleDetachWorkspace(conn net.Conn, msg *protocol.Envelope, log *slog.Logg
 
 	log.Info("detach_workspace", "mount_point", req.MountPoint)
 
-	if err := unmountWorkspace(req.MountPoint); err != nil {
+	if err := detachSequence(req.MountPoint, log); err != nil {
 		sendError(conn, fmt.Sprintf("unmount workspace: %v", err))
 		return
 	}
@@ -123,6 +137,30 @@ func handleDetachWorkspace(conn net.Conn, msg *protocol.Envelope, log *slog.Logg
 	if err := protocol.WriteMessage(conn, resp); err != nil {
 		log.Error("write detach workspace response", "err", err)
 	}
+}
+
+// detachSequence runs the slice-7 unmount flow: sync(2) for durability, then
+// umount(2). On EBUSY: invoke fuser -km to kill processes holding open files
+// under the mount point, then retry umount once. Returns nil on success.
+func detachSequence(mountPoint string, log *slog.Logger) error {
+	syncFs()
+	err := unmountWorkspace(mountPoint)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, syscall.EBUSY) {
+		return err
+	}
+	log.Warn("detach_workspace: umount returned EBUSY, retrying after fuser -km",
+		"mount_point", mountPoint)
+	if killErr := fuserKill(mountPoint); killErr != nil {
+		log.Warn("detach_workspace: fuser -km failed, retrying umount anyway",
+			"mount_point", mountPoint, "err", killErr)
+	}
+	if retryErr := unmountWorkspace(mountPoint); retryErr != nil {
+		return fmt.Errorf("umount after EBUSY retry: %w", retryErr)
+	}
+	return nil
 }
 
 // ensureMountpoint creates the mount-point directory when missing. Returns

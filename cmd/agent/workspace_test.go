@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -388,5 +389,125 @@ func TestDetachWorkspace_UmountFailLeavesStateIntact(t *testing.T) {
 
 	if got := currentWorkspaceMount(); got != "/workspace" {
 		t.Errorf("umount failed yet state cleared: got %q, want /workspace", got)
+	}
+}
+
+// withDetachStubs swaps in fakes for the new slice-7 detach surface: syncFs,
+// fuserKill, and unmountWorkspace. Restored on t.Cleanup.
+func withDetachStubs(t *testing.T, sync func(), kill func(string) error, umount func(string) error) {
+	t.Helper()
+	prevS, prevK, prevU := syncFs, fuserKill, unmountWorkspace
+	if sync != nil {
+		syncFs = sync
+	}
+	if kill != nil {
+		fuserKill = kill
+	}
+	if umount != nil {
+		unmountWorkspace = umount
+	}
+	t.Cleanup(func() {
+		syncFs = prevS
+		fuserKill = prevK
+		unmountWorkspace = prevU
+	})
+}
+
+func TestDetachSequence_CallsSyncBeforeUnmount(t *testing.T) {
+	calls := []string{}
+	withDetachStubs(t,
+		func() { calls = append(calls, "sync") },
+		nil,
+		func(mp string) error { calls = append(calls, "umount:"+mp); return nil },
+	)
+
+	if err := detachSequence("/workspace", discardLogger()); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 2 || calls[0] != "sync" || calls[1] != "umount:/workspace" {
+		t.Errorf("call order = %v, want [sync umount:/workspace]", calls)
+	}
+}
+
+func TestDetachSequence_EBUSYTriggersFuserKillAndRetry(t *testing.T) {
+	umountCalls := 0
+	killCalls := 0
+	withDetachStubs(t,
+		func() {},
+		func(mp string) error { killCalls++; return nil },
+		func(mp string) error {
+			umountCalls++
+			if umountCalls == 1 {
+				return syscall.EBUSY
+			}
+			return nil
+		},
+	)
+
+	if err := detachSequence("/workspace", discardLogger()); err != nil {
+		t.Fatalf("detachSequence: %v", err)
+	}
+	if umountCalls != 2 {
+		t.Errorf("umount calls = %d, want 2 (initial + retry)", umountCalls)
+	}
+	if killCalls != 1 {
+		t.Errorf("fuser kill calls = %d, want 1", killCalls)
+	}
+}
+
+func TestDetachSequence_EBUSYRetryStillFailsReturnsError(t *testing.T) {
+	withDetachStubs(t,
+		func() {},
+		func(mp string) error { return nil },
+		func(mp string) error { return syscall.EBUSY },
+	)
+
+	if err := detachSequence("/workspace", discardLogger()); err == nil {
+		t.Fatal("expected error when retry also returns EBUSY")
+	}
+}
+
+func TestDetachSequence_NonBusyErrorPropagatesWithoutRetry(t *testing.T) {
+	umountCalls := 0
+	killCalls := 0
+	withDetachStubs(t,
+		func() {},
+		func(mp string) error { killCalls++; return nil },
+		func(mp string) error {
+			umountCalls++
+			return errStub("not EBUSY")
+		},
+	)
+
+	if err := detachSequence("/workspace", discardLogger()); err == nil {
+		t.Fatal("expected error")
+	}
+	if umountCalls != 1 {
+		t.Errorf("umount calls = %d, want 1 (no retry for non-EBUSY)", umountCalls)
+	}
+	if killCalls != 0 {
+		t.Errorf("fuser called = %d, want 0 (non-EBUSY skips fuser)", killCalls)
+	}
+}
+
+func TestDetachSequence_FuserFailureDoesNotBlockRetry(t *testing.T) {
+	umountCalls := 0
+	withDetachStubs(t,
+		func() {},
+		func(mp string) error { return errStub("fuser not installed") },
+		func(mp string) error {
+			umountCalls++
+			if umountCalls == 1 {
+				return syscall.EBUSY
+			}
+			return nil
+		},
+	)
+
+	if err := detachSequence("/workspace", discardLogger()); err != nil {
+		t.Fatalf("detachSequence should ignore fuser failure: %v", err)
+	}
+	if umountCalls != 2 {
+		t.Errorf("umount calls = %d, want 2", umountCalls)
 	}
 }
