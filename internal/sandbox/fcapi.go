@@ -72,6 +72,33 @@ func PatchDrive(socketPath, driveID, path string) error {
 	return firecrackerAPICall(socketPath, "PATCH", "/drives/"+driveID, string(body))
 }
 
+// buildDrivesJSON builds the Firecracker "drives" config array.
+// rootfsPath is always present as /dev/vda (root). scratchPath, when non-empty,
+// becomes the next drive. workspacePath, when non-empty, attaches the
+// Workspace data disk (ADR-0001 two-disk architecture) as the next drive.
+// Drive IDs match what the in-VM agent expects.
+func buildDrivesJSON(rootfsPath, scratchPath, workspacePath string) string {
+	type drive struct {
+		DriveID      string `json:"drive_id"`
+		PathOnHost   string `json:"path_on_host"`
+		IsRootDevice bool   `json:"is_root_device"`
+		IsReadOnly   bool   `json:"is_read_only"`
+	}
+	drives := []drive{{
+		DriveID:      "rootfs",
+		PathOnHost:   rootfsPath,
+		IsRootDevice: true,
+	}}
+	if scratchPath != "" {
+		drives = append(drives, drive{DriveID: "scratch", PathOnHost: scratchPath})
+	}
+	if workspacePath != "" {
+		drives = append(drives, drive{DriveID: "workspace", PathOnHost: workspacePath})
+	}
+	b, _ := json.Marshal(drives)
+	return string(b)
+}
+
 // newFirecrackerCmd creates an exec.Cmd for starting Firecracker.
 func newFirecrackerCmd(ctx context.Context, bin, socketPath, configPath, workDir string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, bin,

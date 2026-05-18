@@ -146,10 +146,11 @@ var ErrAtCapacity = errors.New("at capacity")
 
 // VMResources holds configurable VM resources.
 type VMResources struct {
-	VCPU           int    // 0 = use default
-	MemMiB         int    // 0 = use default
-	KernelPath     string // empty = use server default
-	ScratchSizeMiB int    // 0 = no scratch disk, >0 = ephemeral /dev/vdb
+	VCPU              int    // 0 = use default
+	MemMiB            int    // 0 = use default
+	KernelPath        string // empty = use server default
+	ScratchSizeMiB    int    // 0 = no scratch disk, >0 = ephemeral /dev/vdb
+	WorkspaceDiskPath string // empty = no workspace; non-empty hot-attaches as second virtio-blk drive (ADR-0001)
 }
 
 // CreateSandbox provisions a new Firecracker microVM.
@@ -264,7 +265,7 @@ func (m *Manager) CreateSandbox(ctx context.Context, apiKeyID, image string, ttl
 	if kernelPath == "" {
 		kernelPath = m.cfg.KernelPath
 	}
-	cmd, err := m.spawnFirecracker(vmCtx, sb, rootfsPath, kernelPath, scratchPath, vcpu, memMiB)
+	cmd, err := m.spawnFirecracker(vmCtx, sb, rootfsPath, kernelPath, scratchPath, res.WorkspaceDiskPath, vcpu, memMiB)
 	if err != nil {
 		vmCancel()
 		m.cleanupNetworking(tapDevice)
@@ -494,7 +495,7 @@ func (m *Manager) Shutdown(ctx context.Context) {
 }
 
 // spawnFirecracker starts a Firecracker process.
-func (m *Manager) spawnFirecracker(ctx context.Context, sb *store.Sandbox, rootfsPath, kernelPath, scratchPath string, vcpu, memMiB int) (*exec.Cmd, error) {
+func (m *Manager) spawnFirecracker(ctx context.Context, sb *store.Sandbox, rootfsPath, kernelPath, scratchPath, workspacePath string, vcpu, memMiB int) (*exec.Cmd, error) {
 	// Build the Firecracker config JSON and write to state dir.
 	configPath := filepath.Join(sb.StateDir, "vm-config.json")
 
@@ -505,26 +506,7 @@ func (m *Manager) spawnFirecracker(ctx context.Context, sb *store.Sandbox, rootf
 		bootArgs += " pyro.scratch=1"
 	}
 
-	drives := fmt.Sprintf(`[{
-    "drive_id": "rootfs",
-    "path_on_host": %q,
-    "is_root_device": true,
-    "is_read_only": false
-  }]`, rootfsPath)
-
-	if scratchPath != "" {
-		drives = fmt.Sprintf(`[{
-    "drive_id": "rootfs",
-    "path_on_host": %q,
-    "is_root_device": true,
-    "is_read_only": false
-  }, {
-    "drive_id": "scratch",
-    "path_on_host": %q,
-    "is_root_device": false,
-    "is_read_only": false
-  }]`, rootfsPath, scratchPath)
-	}
+	drives := buildDrivesJSON(rootfsPath, scratchPath, workspacePath)
 
 	config := fmt.Sprintf(`{
   "boot-source": {

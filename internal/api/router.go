@@ -309,11 +309,16 @@ func (s *Server) handleCreateSandbox(w http.ResponseWriter, r *http.Request) {
 	}
 
 	start := time.Now()
+	wsDiskPath := ""
+	if ws != nil {
+		wsDiskPath = ws.DiskPath
+	}
 	sb, err := s.manager.CreateSandbox(r.Context(), ak.ID, image, ttl, sandbox.VMResources{
-		VCPU:           req.VCPU,
-		KernelPath:     kernelPath,
-		MemMiB:         req.MemMiB,
-		ScratchSizeMiB: req.ScratchSizeMiB,
+		VCPU:              req.VCPU,
+		KernelPath:        kernelPath,
+		MemMiB:            req.MemMiB,
+		ScratchSizeMiB:    req.ScratchSizeMiB,
+		WorkspaceDiskPath: wsDiskPath,
 	})
 	if err != nil {
 		s.log.Error("create sandbox failed", "err", err)
