@@ -49,7 +49,7 @@ no REST polling, and destroys that sandbox itself. The operator's cancel button 
 the one already on the GitHub Actions page.
 
 And the word would mislead on the one screen where both meanings are visible.
-CONTEXT.md's standing rule is to avoid overloaded terms; a pyro control labelled
+GLOSSARY.md's standing rule is to avoid overloaded terms; a pyro control labelled
 Cancel next to a GitHub control labelled Cancel, doing something materially
 different, is the case the rule exists for.
 
