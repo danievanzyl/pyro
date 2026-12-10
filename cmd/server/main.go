@@ -159,7 +159,7 @@ func main() {
 	}
 
 	// Workspace manager (durable data-disk lifecycle). See
-	// docs/adr/0001-workspaces-are-a-data-disk-not-a-full-rootfs.md.
+	// docs/adr/0008-workspaces-are-a-data-disk-not-a-full-rootfs.md.
 	wsMgr, err := workspace.New(workspace.Config{
 		Store:     st,
 		Formatter: workspace.NewExt4Formatter(),

@@ -1,6 +1,6 @@
 // Package workspace owns the Workspace lifecycle — a durable ext4 data disk
 // that survives across Sandbox lifetimes. The package is image-agnostic and
-// host-side only. See docs/adr/0001-workspaces-are-a-data-disk-not-a-full-rootfs.md
+// host-side only. See docs/adr/0008-workspaces-are-a-data-disk-not-a-full-rootfs.md
 // for the two-disk architecture and rationale.
 package workspace
 
@@ -20,7 +20,7 @@ import (
 	"github.com/google/uuid"
 )
 
-// Sentinel errors. Callers map these to API responses; see ADR-0002 for the
+// Sentinel errors. Callers map these to API responses; see ADR-0009 for the
 // next_action / terminal envelope.
 var (
 	ErrInvalidName   = errors.New("invalid workspace name")

@@ -10,7 +10,7 @@ import (
 )
 
 // Sentinel errors emitted by the safety state machine. The HTTP layer maps
-// these to the ADR-0002 error envelope rows.
+// these to the ADR-0009 error envelope rows.
 var (
 	// ErrPreenRefused signals that FsckPreen would need the destructive `-y`
 	// variant — the host marks the Workspace needs_repair and refuses the
@@ -35,7 +35,7 @@ const (
 
 	// RepairFailedPrefix is prepended to a stored repair_reason after a failed
 	// FsckRepair attempt. Callers detect this with IsRepairFailed to surface
-	// the terminal=true ADR-0002 row.
+	// the terminal=true ADR-0009 row.
 	RepairFailedPrefix = "repair_failed:"
 )
 
@@ -66,7 +66,7 @@ type FsckRunner interface {
 // IsRepairFailed reports whether a stored repair_reason indicates a prior
 // repair attempt already failed. The sandbox-attach handler uses this to
 // flip the error envelope to next_action=create_new_workspace, terminal=true
-// (the "we tried, can't be saved" row from ADR-0002).
+// (the "we tried, can't be saved" row from ADR-0009).
 func IsRepairFailed(reason string) bool {
 	return strings.HasPrefix(reason, RepairFailedPrefix)
 }

@@ -136,7 +136,7 @@ await sb2.stop()
 
 ### Typed errors
 
-All Workspace + sandbox-attach errors carry the ADR-0002 envelope: a
+All Workspace + sandbox-attach errors carry the ADR-0009 envelope: a
 `nextAction` recovery hint and a `terminal` flag. Match by subclass to
 recover algorithmically.
 

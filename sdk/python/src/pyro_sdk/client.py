@@ -55,7 +55,7 @@ class _SandboxNamespace:
                 Mounted at /scratch with overlayfs on /usr, /var, /etc
                 so package installs write to scratch instead of rootfs.
             workspace: Workspace name or UUID to attach at ``/workspace``.
-                Attach errors carry the ADR-0002 envelope and surface as
+                Attach errors carry the ADR-0009 envelope and surface as
                 :class:`WorkspaceError` subclasses.
 
         Returns:

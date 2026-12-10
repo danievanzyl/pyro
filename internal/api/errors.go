@@ -1,5 +1,5 @@
 // Package api — structured error envelope for Workspace + sandbox-attach
-// errors. See docs/adr/0002-machine-readable-recovery-hints-for-workspace-errors.md
+// errors. See docs/adr/0009-machine-readable-recovery-hints-for-workspace-errors.md
 // for the scope: only Workspace and attach errors carry next_action / terminal;
 // the rest of the API keeps its existing {error: "…"} shape.
 package api

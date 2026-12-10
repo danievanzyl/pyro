@@ -3,9 +3,9 @@
 A Workspace is a durable ext4 data disk mounted at ``/workspace`` inside
 a Sandbox. Files written under ``/workspace`` survive across Sandbox
 lifetimes; the rest of the FS is always pristine from the image. See
-the PRD (issue #5) and ADR-0001 for the two-disk architecture.
+the PRD (issue #5) and ADR-0008 for the two-disk architecture.
 
-Errors carry the ADR-0002 envelope (``next_action`` + ``terminal``).
+Errors carry the ADR-0009 envelope (``next_action`` + ``terminal``).
 The SDK surfaces them as typed subclasses of :class:`WorkspaceError`.
 """
 
@@ -98,7 +98,7 @@ async def _workspace_request(
     json: dict[str, Any] | None = None,
     params: dict[str, Any] | None = None,
 ) -> Any:
-    """HTTP call that translates the ADR-0002 envelope to typed errors.
+    """HTTP call that translates the ADR-0009 envelope to typed errors.
 
     The shared ``Pyro._request`` raises ``SandboxNotFoundError`` on 404
     and lacks the next_action/terminal semantics, so Workspace endpoints
@@ -116,7 +116,7 @@ async def _workspace_request(
 
 
 def _envelope_to_error(resp: httpx.Response) -> Exception:
-    """Decode the ADR-0002 error envelope into a typed exception.
+    """Decode the ADR-0009 error envelope into a typed exception.
 
     Falls back to a plain :class:`PyroError` if the body doesn't carry
     the envelope (e.g. 5xx with a string body).

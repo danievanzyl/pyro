@@ -64,7 +64,7 @@ func currentWorkspaceMount() string {
 //
 // Mount-point fallback: if the image didn't bake the directory in, the agent
 // mkdir's it. CreatedMountpoint=true is set on the response so the host can
-// increment pyro_workspace_image_missing_mountpoint_total — see ADR-0001.
+// increment pyro_workspace_image_missing_mountpoint_total — see ADR-0008.
 func handleAttachWorkspace(conn net.Conn, msg *protocol.Envelope, log *slog.Logger) {
 	req, err := protocol.DecodePayload[protocol.AttachWorkspaceRequest](msg)
 	if err != nil {

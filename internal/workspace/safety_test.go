@@ -202,7 +202,7 @@ func TestRequestRepairFailureMarksRepairFailed(t *testing.T) {
 func TestRepairFailedPrefixMarksTerminalAttach(t *testing.T) {
 	// IsTerminalAttachState reports true when a previous repair attempt failed —
 	// the sandbox attach path uses this to flip the next_action to
-	// create_new_workspace + terminal: true (ADR-0002).
+	// create_new_workspace + terminal: true (ADR-0009).
 	if !IsRepairFailed("repair_failed:fsck_preen_refused") {
 		t.Errorf("IsRepairFailed should match 'repair_failed:…'")
 	}

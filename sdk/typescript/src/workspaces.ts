@@ -3,9 +3,9 @@
  * A Workspace is a durable ext4 data disk mounted at `/workspace` inside
  * a Sandbox. Files written under `/workspace` survive across Sandbox
  * lifetimes; the rest of the FS is always pristine from the image.
- * See the PRD (issue #5) and ADR-0001 for the two-disk architecture.
+ * See the PRD (issue #5) and ADR-0008 for the two-disk architecture.
  *
- * Errors carry the ADR-0002 envelope (`next_action` + `terminal`).
+ * Errors carry the ADR-0009 envelope (`next_action` + `terminal`).
  * The SDK surfaces them as typed subclasses of `WorkspaceError`.
  */
 import type { Pyro } from "./client.js";
@@ -97,7 +97,7 @@ export class WorkspacesNamespace {
   }
 }
 
-/** HTTP call that translates the ADR-0002 envelope to typed errors.
+/** HTTP call that translates the ADR-0009 envelope to typed errors.
  *
  * The shared `Pyro.request` raises `SandboxNotFoundError` on 404 and lacks
  * the next_action/terminal semantics, so Workspace endpoints bypass it and

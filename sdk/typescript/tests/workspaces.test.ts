@@ -1,7 +1,7 @@
 /**
  * Unit tests for the Workspaces surface — fake server via vitest `fetch` mock.
  *
- * Mirrors the ADR-0002 error envelope: 4xx Workspace + sandbox-attach errors
+ * Mirrors the ADR-0009 error envelope: 4xx Workspace + sandbox-attach errors
  * ship `{error: {message, next_action, terminal, details?}}`. The SDK must
  * map server responses to typed exceptions whose `nextAction` is a
  * `NextAction` string union and whose `terminal` is a boolean.

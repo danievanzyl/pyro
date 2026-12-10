@@ -1,6 +1,6 @@
 """Unit tests for the Workspaces surface — fake server via respx.
 
-Mirrors the ADR-0002 error envelope: 4xx Workspace + sandbox-attach errors
+Mirrors the ADR-0009 error envelope: 4xx Workspace + sandbox-attach errors
 ship `{error: {message, next_action, terminal, details?}}`. The SDK must
 map server responses to typed exceptions whose `next_action` is a
 `NextAction` enum and whose `terminal` is a bool.

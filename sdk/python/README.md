@@ -114,7 +114,7 @@ async def main():
 asyncio.run(main())
 ```
 
-Workspace errors carry an ADR-0002 envelope so agents can decide
+Workspace errors carry an ADR-0009 envelope so agents can decide
 algorithmically whether to retry, recover, or recreate:
 
 ```python

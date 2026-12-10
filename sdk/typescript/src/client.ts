@@ -38,7 +38,7 @@ class SandboxNamespace {
     if (options?.scratchSizeMib && options.scratchSizeMib > 0) body.scratch_size_mib = options.scratchSizeMib;
     if (options?.workspace !== undefined) body.workspace = options.workspace;
 
-    // Workspace-attach errors carry the ADR-0002 envelope; route them through
+    // Workspace-attach errors carry the ADR-0009 envelope; route them through
     // the workspace classifier so callers can catch typed exceptions. Calls
     // without a workspace= keep the original error path (no behavior change
     // for existing users).
@@ -142,7 +142,7 @@ export class Pyro {
   /** @internal — POST /sandboxes with optional workspace-aware error routing.
    *
    * When `routeWorkspaceErrors` is true (i.e. caller passed `workspace=`),
-   * 4xx responses are decoded via the ADR-0002 envelope and surface as
+   * 4xx responses are decoded via the ADR-0009 envelope and surface as
    * typed `WorkspaceError` subclasses. Otherwise the shared mapping is used.
    */
   async requestSandboxCreate(

@@ -9,7 +9,7 @@ from typing import Any
 class NextAction(str, Enum):
     """Closed-set recovery hint shipped on Workspace + attach errors.
 
-    See ADR-0002. New server values surface as ``UNKNOWN`` so older clients
+    See ADR-0009. New server values surface as ``UNKNOWN`` so older clients
     don't crash on a forward-compat addition.
     """
 
@@ -128,7 +128,7 @@ class ImageConflictError(ImageError):
 class WorkspaceError(PyroError):
     """Base for Workspace + sandbox-attach errors.
 
-    Carries the structured ADR-0002 envelope. Subclasses are selected
+    Carries the structured ADR-0009 envelope. Subclasses are selected
     primarily by ``next_action``, secondarily by HTTP status. Unknown
     ``next_action`` values fall back to the base class with
     ``next_action == NextAction.UNKNOWN``.

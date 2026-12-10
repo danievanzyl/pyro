@@ -28,7 +28,7 @@ export interface CreateSandboxOptions {
   /** Ephemeral scratch disk in MiB (0 = none). Mounted at /scratch with overlayfs. */
   scratchSizeMib?: number;
   /** Workspace name or UUID to attach at `/workspace`. Attach errors carry the
-   * ADR-0002 envelope and surface as `WorkspaceError` subclasses. */
+   * ADR-0009 envelope and surface as `WorkspaceError` subclasses. */
   workspace?: string;
 }
 

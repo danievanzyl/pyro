@@ -40,7 +40,7 @@ const (
 )
 
 // Workspace is a durable data disk that survives across Sandbox lifetimes.
-// See docs/adr/0001-workspaces-are-a-data-disk-not-a-full-rootfs.md.
+// See docs/adr/0008-workspaces-are-a-data-disk-not-a-full-rootfs.md.
 type Workspace struct {
 	ID                string          `json:"id"`
 	APIKeyID          string          `json:"api_key_id"`

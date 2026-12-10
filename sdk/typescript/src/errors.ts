@@ -124,7 +124,7 @@ export class ImageConflictError extends ImageError {
 }
 
 // ---------------------------------------------------------------------------
-// Workspaces (ADR-0002 error envelope)
+// Workspaces (ADR-0009 error envelope)
 // ---------------------------------------------------------------------------
 
 /** Closed-set recovery hint shipped on Workspace + attach errors.
@@ -153,7 +153,7 @@ export function parseNextAction(raw: unknown): NextAction {
 
 /** Base error for Workspace + sandbox-attach failures.
  *
- * Carries the structured ADR-0002 envelope. Subclasses are selected
+ * Carries the structured ADR-0009 envelope. Subclasses are selected
  * primarily by `nextAction`, secondarily by HTTP status. Unknown
  * `nextAction` values fall back to the base class with
  * `nextAction === NextAction.Unknown`.
@@ -273,7 +273,7 @@ export function classifyWorkspaceError(args: {
 /** Decode an HTTP error response into a typed WorkspaceError.
  *
  * Falls back to a plain `PyroError` if the body doesn't carry the
- * ADR-0002 envelope (e.g. 5xx with a string body).
+ * ADR-0009 envelope (e.g. 5xx with a string body).
  */
 export async function workspaceErrorFromResponse(resp: Response): Promise<Error> {
   let body: unknown = null;

@@ -90,7 +90,7 @@ func MergeEnv(image []string, req map[string]string) []string {
 //
 // The workspace-mount tier exists so commands like `npm install` and
 // `git clone` land in the persistent area without the caller passing flags —
-// see ADR-0001 (two-disk architecture) and PRD danievanzyl/pyro#5.
+// see ADR-0008 (two-disk architecture) and PRD danievanzyl/pyro#5.
 func ResolveCwd(image *ImageConfig, reqCwd, workspaceMount string) string {
 	if reqCwd != "" {
 		return reqCwd
