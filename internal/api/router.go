@@ -68,9 +68,23 @@ type ServerConfig struct {
 	WorkspaceMgr *workspace.Manager
 }
 
+// sandboxManager is the part of sandbox.Manager the handlers use. It is an
+// interface so tests can run the create path without Firecracker.
+type sandboxManager interface {
+	ActiveCount() int
+	CreateSandbox(ctx context.Context, apiKeyID, image string, ttl time.Duration, res sandbox.VMResources) (*store.Sandbox, error)
+	DestroySandbox(ctx context.Context, id string) error
+	DestroySandboxDetached(ctx context.Context, id string, cleanDetach bool) error
+	AttachWorkspaceInVM(ctx context.Context, sandboxID, mountPoint, expectedWorkspaceID string) (*sandbox.AttachWorkspaceResult, error)
+	DetachWorkspaceInVM(ctx context.Context, sandboxID, mountPoint string) error
+	ExecInSandbox(ctx context.Context, id string, req *protocol.ExecRequest) (*protocol.ExecResponse, error)
+	WriteFileInSandbox(ctx context.Context, id string, req *protocol.FileWriteRequest) (*protocol.FileWriteResponse, error)
+	ReadFileFromSandbox(ctx context.Context, id string, req *protocol.FileReadRequest) (*protocol.FileReadResponse, error)
+}
+
 // Server is the HTTP API server.
 type Server struct {
-	manager      *sandbox.Manager
+	manager      sandboxManager
 	store        *store.Store
 	log          *slog.Logger
 	router       chi.Router
@@ -246,7 +260,7 @@ func (s *Server) handleCreateSandbox(w http.ResponseWriter, r *http.Request) {
 
 	// Resolve Workspace early — fail fast before VM spawn if invalid/missing.
 	// Lock acquisition happens after the sandbox row exists so we can record
-	// the holding sandbox_id atomically. ADR-0001 covers why we keep the
+	// the holding sandbox_id atomically. ADR-0008 covers why we keep the
 	// workspace separate from the rootfs.
 	var ws *store.Workspace
 	if req.Workspace != "" {
@@ -278,7 +292,7 @@ func (s *Server) handleCreateSandbox(w http.ResponseWriter, r *http.Request) {
 				map[string]any{"holding_sandbox_id": ws.AttachedSandboxID})
 			return
 		case store.WorkspaceStatusNeedsRepair:
-			// ADR-0002: distinguish "first time we hit this" from "we already
+			// ADR-0009: distinguish "first time we hit this" from "we already
 			// tried to repair and the disk is unrecoverable". The PATCH
 			// request_repair path tags repair_reason with RepairFailedPrefix
 			// after a failed FsckRepair; we flip the envelope to terminal+
@@ -362,9 +376,9 @@ func (s *Server) handleCreateSandbox(w http.ResponseWriter, r *http.Request) {
 
 	// Acquire Workspace attach lock now that we have a sandbox ID, then
 	// tell the in-VM agent to mount the data disk. Cold-boot path declares
-	// the drive as /dev/vdb in FC config (see internal/sandbox/fcapi.go);
+	// the drive in the FC config (see buildDrivesJSON in internal/sandbox);
 	// the vsock attach hands the agent the device + mount point so it can
-	// mount + read the beacon. ADR-0001 covers the two-disk split.
+	// mount + read the beacon. ADR-0008 covers the two-disk split.
 	if ws != nil {
 		if err := s.workspaceMgr.AcquireAttach(r.Context(), ws.ID, sb.ID); err != nil {
 			// Roll back the sandbox so the caller can retry cleanly.
@@ -382,7 +396,7 @@ func (s *Server) handleCreateSandbox(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		result, err := s.manager.AttachWorkspaceInVM(r.Context(), sb.ID, "/dev/vdb", "/workspace", ws.ID)
+		result, err := s.manager.AttachWorkspaceInVM(r.Context(), sb.ID, "/workspace", ws.ID)
 		if err != nil {
 			// VM-side mount failed — release the lock and tear down so the
 			// caller can retry. The disk file is left intact; lock release
@@ -399,13 +413,15 @@ func (s *Server) handleCreateSandbox(w http.ResponseWriter, r *http.Request) {
 		}
 		// Beacon identity check (issue #7): the agent reads
 		// /workspace/.pyro/workspace.json and acks the embedded workspace_id.
-		// A mismatch means the host's disk file was swapped with another
+		// A mismatch, or no beacon at all (every workspace gets one when it is
+		// created, and an empty one means the agent mounted another disk),
+		// means the host's disk file was swapped with another
 		// Workspace's (file-shuffle, restore bug, manual fiddling). We
 		// transition to needs_repair with identity_mismatch, tear the
 		// sandbox down, and surface request_repair. The agent does NOT
 		// write to the disk before this check — its only operation was
 		// reading the beacon.
-		if result.BeaconWorkspaceID != "" && result.BeaconWorkspaceID != ws.ID {
+		if result.BeaconWorkspaceID != ws.ID {
 			s.log.Warn("workspace beacon id mismatch",
 				"expected", ws.ID, "got", result.BeaconWorkspaceID, "sandbox", sb.ID)
 			// Best-effort unmount before tearing down the VM.
@@ -552,22 +568,17 @@ func (s *Server) handleDeleteSandbox(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if err := s.manager.DestroySandbox(r.Context(), id); err != nil {
+	// DestroySandboxDetached releases the attach lock once the VM is gone and
+	// records `cleanDetach` so the next attach knows whether to run FsckPreen.
+	if err := s.manager.DestroySandboxDetached(r.Context(), id, cleanDetach); err != nil {
 		s.log.Error("destroy sandbox failed", "id", id, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to destroy sandbox"})
 		return
 	}
-
-	// Release the attach lock now that the VM is gone. `cleanDetach` is
-	// recorded so slice 7's preen-on-unclean path has the signal it needs.
 	if attachedWS != nil {
-		if err := s.workspaceMgr.ReleaseAttach(r.Context(), attachedWS.ID, cleanDetach); err != nil {
-			s.log.Error("workspace release", "id", attachedWS.ID, "err", err)
-		} else {
-			s.publishEvent("workspace.detached", map[string]any{
-				"id": attachedWS.ID, "sandbox_id": id, "clean": cleanDetach,
-			})
-		}
+		s.publishEvent("workspace.detached", map[string]any{
+			"id": attachedWS.ID, "sandbox_id": id, "clean": cleanDetach,
+		})
 	}
 
 	if s.metrics != nil {

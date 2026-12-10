@@ -13,6 +13,7 @@ package sandbox
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -150,7 +151,7 @@ type VMResources struct {
 	MemMiB            int    // 0 = use default
 	KernelPath        string // empty = use server default
 	ScratchSizeMiB    int    // 0 = no scratch disk, >0 = ephemeral /dev/vdb
-	WorkspaceDiskPath string // empty = no workspace; non-empty hot-attaches as second virtio-blk drive (ADR-0001)
+	WorkspaceDiskPath string // empty = no workspace; non-empty attaches as a virtio-blk drive at boot (ADR-0008)
 }
 
 // CreateSandbox provisions a new Firecracker microVM.
@@ -399,9 +400,8 @@ type AttachWorkspaceResult struct {
 }
 
 // AttachWorkspaceInVM tells the in-VM agent to mount the workspace drive
-// (declared as /dev/vdb in the FC config) at /workspace and ack the on-disk
-// beacon. ADR-0001 covers why the workspace is a separate virtio-blk device.
-func (m *Manager) AttachWorkspaceInVM(ctx context.Context, sandboxID, device, mountPoint, expectedWorkspaceID string) (*AttachWorkspaceResult, error) {
+// (see workspaceDevice) at mountPoint and ack the on-disk beacon. ADR-0008 covers why the workspace is a separate virtio-blk device.
+func (m *Manager) AttachWorkspaceInVM(ctx context.Context, sandboxID, mountPoint, expectedWorkspaceID string) (*AttachWorkspaceResult, error) {
 	m.mu.RLock()
 	handle, ok := m.active[sandboxID]
 	m.mu.RUnlock()
@@ -423,7 +423,7 @@ func (m *Manager) AttachWorkspaceInVM(ctx context.Context, sandboxID, device, mo
 	env := &protocol.Envelope{
 		Type: protocol.TypeAttachWorkspaceRequest,
 		Payload: &protocol.AttachWorkspaceRequest{
-			Device:              device,
+			Device:              workspaceDevice(handle.sandbox.StateDir),
 			MountPoint:          mountPoint,
 			ExpectedWorkspaceID: expectedWorkspaceID,
 		},
@@ -494,8 +494,15 @@ func (m *Manager) DetachWorkspaceInVM(ctx context.Context, sandboxID, mountPoint
 	return nil
 }
 
-// DestroySandbox kills a VM and cleans up all resources.
+// DestroySandbox kills a VM and cleans up all resources. A workspace attached
+// to it is released as an unclean detach.
 func (m *Manager) DestroySandbox(ctx context.Context, id string) error {
+	return m.DestroySandboxDetached(ctx, id, false)
+}
+
+// DestroySandboxDetached is DestroySandbox for a caller that already asked the
+// agent to unmount /workspace. cleanDetach records whether the agent confirmed.
+func (m *Manager) DestroySandboxDetached(ctx context.Context, id string, cleanDetach bool) error {
 	m.mu.Lock()
 	handle, ok := m.active[id]
 	if ok {
@@ -527,9 +534,25 @@ func (m *Manager) DestroySandbox(ctx context.Context, id string) error {
 	if err := m.store.UpdateSandboxState(ctx, id, store.StateDestroyed); err != nil {
 		m.log.Error("update sandbox state", "id", id, "err", err)
 	}
+	m.releaseWorkspace(ctx, id, cleanDetach)
 
 	m.log.Info("sandbox destroyed", "id", id)
 	return nil
+}
+
+// releaseWorkspace frees the workspace attached to a sandbox that no longer
+// exists. Without it the workspace stays attached to a dead sandbox forever.
+func (m *Manager) releaseWorkspace(ctx context.Context, sandboxID string, cleanDetach bool) {
+	ws, err := m.store.GetWorkspaceBySandbox(ctx, sandboxID)
+	if err != nil || ws == nil {
+		if err != nil {
+			m.log.Error("find attached workspace", "sandbox", sandboxID, "err", err)
+		}
+		return
+	}
+	if err := m.store.ReleaseWorkspaceAttachLock(ctx, ws.ID, time.Now().UTC(), cleanDetach); err != nil {
+		m.log.Error("release workspace", "id", ws.ID, "sandbox", sandboxID, "err", err)
+	}
 }
 
 // Reconcile recovers orphaned VMs after a server restart.
@@ -550,6 +573,7 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 			m.cleanupNetworking(sb.TapDevice)
 			os.RemoveAll(sb.StateDir)
 			m.store.UpdateSandboxState(ctx, sb.ID, store.StateDestroyed)
+			m.releaseWorkspace(ctx, sb.ID, false)
 			continue
 		}
 
@@ -575,6 +599,7 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 			m.cleanupNetworking(sb.TapDevice)
 			os.RemoveAll(sb.StateDir)
 			m.store.UpdateSandboxState(ctx, sb.ID, store.StateDestroyed)
+			m.releaseWorkspace(ctx, sb.ID, false)
 		}
 	}
 
@@ -595,6 +620,43 @@ func (m *Manager) Shutdown(ctx context.Context) {
 	for _, h := range handles {
 		m.DestroySandbox(ctx, h.sandbox.ID)
 	}
+}
+
+// buildDrivesJSON builds the Firecracker "drives" config array.
+// rootfsPath is always present as /dev/vda (root). scratchPath, when non-empty,
+// becomes the next drive. workspacePath, when non-empty, attaches the
+// Workspace data disk (ADR-0008 two-disk architecture) as the next drive.
+// Drive IDs match what the in-VM agent expects. The device order here fixes
+// the guest names, see workspaceDevice.
+func buildDrivesJSON(rootfsPath, scratchPath, workspacePath string) string {
+	type drive struct {
+		DriveID      string `json:"drive_id"`
+		PathOnHost   string `json:"path_on_host"`
+		IsRootDevice bool   `json:"is_root_device"`
+		IsReadOnly   bool   `json:"is_read_only"`
+	}
+	drives := []drive{{
+		DriveID:      "rootfs",
+		PathOnHost:   rootfsPath,
+		IsRootDevice: true,
+	}}
+	if scratchPath != "" {
+		drives = append(drives, drive{DriveID: "scratch", PathOnHost: scratchPath})
+	}
+	if workspacePath != "" {
+		drives = append(drives, drive{DriveID: "workspace", PathOnHost: workspacePath})
+	}
+	b, _ := json.Marshal(drives)
+	return string(b)
+}
+
+// workspaceDevice is the guest device of the workspace drive: the drive after
+// rootfs (/dev/vda) and, when present, scratch (/dev/vdb).
+func workspaceDevice(stateDir string) string {
+	if _, err := os.Stat(filepath.Join(stateDir, "scratch.ext4")); err == nil {
+		return "/dev/vdc"
+	}
+	return "/dev/vdb"
 }
 
 // spawnFirecracker starts a Firecracker process.
