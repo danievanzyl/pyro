@@ -43,13 +43,14 @@
 - [ ] Multi-host clustering (out of scope for v1)
 - [ ] GPU passthrough
 - [ ] Prometheus /metrics endpoint serving (OTEL provider is wired, needs HTTP handler)
+- [ ] UI test harness: Vitest + svelte-testing-library for component/singleton tests, Playwright for e2e (deferred from docker-images-ui PR)
 - [ ] (Moot under two-disk Workspace model — left here for history): host-side qcow2 / guest-side overlayfs full-rootfs persistence. Superseded by Workspace = `/workspace` data disk.
 
 ## Workspaces feature follow-ups
 
 - [ ] Workspace import/export endpoints — design and ship once a real user has asked for it twice. Deferred: tarball format, size limits, streaming vs buffered, attached-state semantics for export (refuse vs snapshot-then-export), credential model for fetch-from-URL imports — all unresolved.
 - [ ] Destroy flow change in `internal/sandbox/manager.go`: send vsock `unmount-workspace` message to agent on graceful destroy, await ack (default 3s, configurable up to 30s via `DELETE /sandboxes/{id}?unmount_timeout=…`), then teardown. On timeout, SIGKILL + mark `last_clean_detach=false`. Agent's unmount strategy: `sync` → `fstrim /workspace` → `umount /workspace`; on `EBUSY` retry once after `fuser -km /workspace`.
-- [ ] Future: full structured-error envelope across the entire API (supersedes the scoped `next_action`/`terminal` contract in ADR-0002). Don't ship until there's a second feature that wants the same affordance.
+- [ ] Future: full structured-error envelope across the entire API (supersedes the scoped `next_action`/`terminal` contract in ADR-0009). Don't ship until there's a second feature that wants the same affordance.
 
 - [ ] Drop `/workspace` mountpoint-fallback in the agent once `pyro_workspace_image_missing_mountpoint_total` has been zero for 4 weeks across all images. Update image-build docs to require `/workspace` as part of the image contract.
 - [ ] OTEL metrics for Workspaces:

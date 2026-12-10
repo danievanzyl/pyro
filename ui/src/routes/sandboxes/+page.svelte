@@ -1,13 +1,12 @@
 <script>
-	import { apiFetch, getApiKey } from '$lib/auth.svelte.js';
+	import { apiFetch } from '$lib/auth.svelte.js';
+	import { subscribe } from '$lib/events.svelte.js';
 
 	let sandboxes = $state([]);
-	let kernels = $state([]);
 	let error = $state('');
 	let creating = $state(false);
 	let newTTL = $state(3600);
 	let newImage = $state('default');
-	let newKernel = $state('');
 	let newVCPU = $state(1);
 	let newMemMiB = $state(256);
 	let newScratchMiB = $state(0);
@@ -20,36 +19,23 @@
 		} catch (e) { error = e.message; }
 	}
 
-	async function fetchKernels() {
-		try {
-			const res = await apiFetch('/kernels');
-			if (res.ok) kernels = await res.json();
-		} catch {}
-	}
-
-	let eventSource = null;
-	let sseRetries = 0;
-
-	function connectSSE() {
-		const key = getApiKey();
-		if (!key || sseRetries > 3) return;
-		eventSource = new EventSource(`/api/events?api_key=${encodeURIComponent(key)}`);
-		eventSource.addEventListener('sandbox.created', () => refresh());
-		eventSource.addEventListener('sandbox.destroyed', () => refresh());
-		eventSource.addEventListener('sandbox.exec', () => refresh());
-		eventSource.addEventListener('connected', () => { sseRetries = 0; });
-		eventSource.onerror = () => {
-			sseRetries++;
-			eventSource.close();
-			eventSource = null;
+	$effect(() => {
+		const unsubs = [
+			subscribe('sandbox.created', () => refresh()),
+			subscribe('sandbox.destroyed', () => refresh()),
+			subscribe('sandbox.exec', () => refresh()),
+		];
+		const fallbackTimer = setInterval(refresh, 10000); // Fallback polling (SSE handles real-time)
+		return () => {
+			unsubs.forEach((u) => u());
+			clearInterval(fallbackTimer);
 		};
-	}
+	});
 
 	async function createSandbox() {
 		creating = true;
 		try {
 			const body = { ttl: newTTL, image: newImage, vcpu: newVCPU, mem_mib: newMemMiB };
-			if (newKernel) body.kernel = newKernel;
 			if (newScratchMiB > 0) body.scratch_size_mib = newScratchMiB;
 			const res = await apiFetch('/sandboxes', {
 				method: 'POST',
@@ -88,9 +74,6 @@
 	}
 
 	refresh();
-	fetchKernels();
-	connectSSE();
-	setInterval(refresh, 10000); // Fallback polling (SSE handles real-time)
 </script>
 
 <div class="page-header">
@@ -116,15 +99,6 @@
 				<option value="ubuntu">ubuntu</option>
 				<option value="python">python</option>
 				<option value="node">node</option>
-			</select>
-		</div>
-		<div class="field">
-			<label for="kernel-select">Kernel</label>
-			<select id="kernel-select" bind:value={newKernel}>
-				<option value="">latest</option>
-				{#each kernels as k}
-					<option value={k.version}>{k.version}</option>
-				{/each}
 			</select>
 		</div>
 		<div class="field">

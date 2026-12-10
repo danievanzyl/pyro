@@ -22,12 +22,12 @@ import (
 	"syscall"
 	"time"
 
-	pyro "github.com/danievanzyl/pyro"
 	"github.com/danievanzyl/pyro/internal/api"
 	"github.com/danievanzyl/pyro/internal/observability"
 	"github.com/danievanzyl/pyro/internal/sandbox"
 	"github.com/danievanzyl/pyro/internal/store"
 	"github.com/danievanzyl/pyro/internal/workspace"
+	"github.com/danievanzyl/pyro/ui"
 )
 
 func main() {
@@ -41,7 +41,7 @@ func main() {
 		kernelPath     = flag.String("kernel", "/opt/pyro/images/vmlinux", "Guest kernel path")
 		rootfsPath     = flag.String("rootfs", "/opt/pyro/images/rootfs.ext4", "Default rootfs path")
 		bridgeName     = flag.String("bridge", "fcbr0", "Network bridge name")
-		maxSandboxes   = flag.Int("max-sandboxes", 100, "Maximum concurrent sandboxes")
+		maxSandboxes   = flag.Int("max-sandboxes", 100, "Maximum concurrent sandboxes (0 = no limit)")
 		reaperInterval = flag.Duration("reaper-interval", 5*time.Second, "TTL reaper check interval")
 		execTimeout    = flag.Duration("exec-timeout", 300*time.Second, "Default exec timeout")
 		otlpEndpoint   = flag.String("otlp-endpoint", "", "OTLP HTTP endpoint (e.g., localhost:4318)")
@@ -153,7 +153,7 @@ func main() {
 	}
 
 	// Embedded UI.
-	uiFS, err := fs.Sub(pyro.UIBuild, "ui/build")
+	uiFS, err := fs.Sub(ui.Build, "build")
 	if err != nil {
 		log.Warn("ui embed not available", "err", err)
 	}

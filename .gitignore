@@ -13,9 +13,12 @@ ui/bun.lock
 .gstack/
 /fcctl
 /server
+/pyro
 sdk/python/.venv/
 sdk/python/*.egg-info/
 sdk/python/**/__pycache__/
 sdk/typescript/node_modules/
 sdk/typescript/dist/
 network-requests.txt
+issues/done/*.md
+issues/*.md
