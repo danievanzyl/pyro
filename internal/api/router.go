@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"path"
 	"regexp"
 	"strings"
 	"time"
@@ -18,6 +20,7 @@ import (
 	"github.com/danievanzyl/pyro/internal/sandbox"
 	"github.com/danievanzyl/pyro/internal/sandbox/imagestate"
 	"github.com/danievanzyl/pyro/internal/store"
+	"github.com/danievanzyl/pyro/internal/workspace"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -28,6 +31,15 @@ var validName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 
 // maxRequestBody limits JSON request body size to prevent OOM from oversized payloads.
 const maxRequestBody = 1 << 20 // 1 MiB
+
+// isReservedWorkspacePath reports whether p targets the Pyro-reserved
+// /workspace/.pyro/ namespace. Used to refuse writes to the identity beacon
+// and any future metadata under that prefix. Path is cleaned first so
+// traversal segments can't sneak past the prefix check.
+func isReservedWorkspacePath(p string) bool {
+	cleaned := path.Clean("/" + strings.TrimLeft(p, "/"))
+	return cleaned == "/workspace/.pyro" || strings.HasPrefix(cleaned, "/workspace/.pyro/")
+}
 
 // validateEnvKeys rejects env var keys that contain '=' or are empty.
 func validateEnvKeys(env map[string]string) string {
@@ -47,26 +59,42 @@ func validateEnvKeys(env map[string]string) string {
 
 // ServerConfig holds optional dependencies for the API server.
 type ServerConfig struct {
-	Metrics  *observability.Metrics
-	Quota    *QuotaEnforcer
-	ImageMgr *sandbox.ImageManager
-	UIFS     fs.FS // embedded SvelteKit build
-	EventBus *EventBus
-	Pool     *sandbox.Pool
+	Metrics      *observability.Metrics
+	Quota        *QuotaEnforcer
+	ImageMgr     *sandbox.ImageManager
+	UIFS         fs.FS // embedded SvelteKit build
+	EventBus     *EventBus
+	Pool         *sandbox.Pool
+	WorkspaceMgr *workspace.Manager
+}
+
+// sandboxManager is the part of sandbox.Manager the handlers use. It is an
+// interface so tests can run the create path without Firecracker.
+type sandboxManager interface {
+	ActiveCount() int
+	CreateSandbox(ctx context.Context, apiKeyID, image string, ttl time.Duration, res sandbox.VMResources) (*store.Sandbox, error)
+	DestroySandbox(ctx context.Context, id string) error
+	DestroySandboxDetached(ctx context.Context, id string, cleanDetach bool) error
+	AttachWorkspaceInVM(ctx context.Context, sandboxID, mountPoint, expectedWorkspaceID string) (*sandbox.AttachWorkspaceResult, error)
+	DetachWorkspaceInVM(ctx context.Context, sandboxID, mountPoint string) error
+	ExecInSandbox(ctx context.Context, id string, req *protocol.ExecRequest) (*protocol.ExecResponse, error)
+	WriteFileInSandbox(ctx context.Context, id string, req *protocol.FileWriteRequest) (*protocol.FileWriteResponse, error)
+	ReadFileFromSandbox(ctx context.Context, id string, req *protocol.FileReadRequest) (*protocol.FileReadResponse, error)
 }
 
 // Server is the HTTP API server.
 type Server struct {
-	manager  *sandbox.Manager
-	store    *store.Store
-	log      *slog.Logger
-	router   chi.Router
-	metrics  *observability.Metrics
-	quota    *QuotaEnforcer
-	imageMgr *sandbox.ImageManager
-	uiFS     fs.FS
-	eventBus *EventBus
-	pool     *sandbox.Pool
+	manager      sandboxManager
+	store        *store.Store
+	log          *slog.Logger
+	router       chi.Router
+	metrics      *observability.Metrics
+	quota        *QuotaEnforcer
+	imageMgr     *sandbox.ImageManager
+	uiFS         fs.FS
+	eventBus     *EventBus
+	pool         *sandbox.Pool
+	workspaceMgr *workspace.Manager
 }
 
 // NewServer creates an API server.
@@ -83,6 +111,7 @@ func NewServer(manager *sandbox.Manager, st *store.Store, log *slog.Logger, cfg 
 		s.uiFS = cfg.UIFS
 		s.eventBus = cfg.EventBus
 		s.pool = cfg.Pool
+		s.workspaceMgr = cfg.WorkspaceMgr
 	}
 	s.setupRoutes()
 	return s
@@ -118,6 +147,14 @@ func (s *Server) setupRoutes() {
 			r.Post("/sandboxes/{id}/exec", s.handleExecInSandbox)
 			r.Put("/sandboxes/{id}/files/*", s.handleFileWrite)
 			r.Get("/sandboxes/{id}/files/*", s.handleFileRead)
+
+			if s.workspaceMgr != nil {
+				r.Post("/workspaces", s.handleCreateWorkspace)
+				r.Get("/workspaces", s.handleListWorkspaces)
+				r.Get("/workspaces/{name_or_id}", s.handleGetWorkspace)
+				r.Patch("/workspaces/{name_or_id}", s.handlePatchWorkspace)
+				r.Delete("/workspaces/{name_or_id}", s.handleDeleteWorkspace)
+			}
 		})
 
 		// Authenticated image + audit + key routes.
@@ -173,6 +210,7 @@ type CreateSandboxRequest struct {
 	VCPU           int    `json:"vcpu,omitempty"`             // vCPU count (0 = image/server default)
 	MemMiB         int    `json:"mem_mib,omitempty"`          // memory in MiB (0 = image/server default)
 	ScratchSizeMiB int    `json:"scratch_size_mib,omitempty"` // ephemeral scratch disk in MiB (0 = none)
+	Workspace      string `json:"workspace,omitempty"`        // Workspace name or UUID to attach as /workspace
 }
 
 func (s *Server) handleCreateSandbox(w http.ResponseWriter, r *http.Request) {
@@ -220,6 +258,81 @@ func (s *Server) handleCreateSandbox(w http.ResponseWriter, r *http.Request) {
 	ak := APIKeyFromContext(r.Context())
 	ttl := time.Duration(req.TTL) * time.Second
 
+	// Resolve Workspace early — fail fast before VM spawn if invalid/missing.
+	// Lock acquisition happens after the sandbox row exists so we can record
+	// the holding sandbox_id atomically. ADR-0008 covers why we keep the
+	// workspace separate from the rootfs.
+	var ws *store.Workspace
+	if req.Workspace != "" {
+		if s.workspaceMgr == nil {
+			writeWorkspaceError(w, http.StatusBadRequest,
+				"workspaces are not enabled on this server",
+				ActionFixInput, false, nil)
+			return
+		}
+		var err error
+		ws, err = s.workspaceMgr.Resolve(r.Context(), ak.ID, req.Workspace)
+		if err != nil {
+			s.log.Error("workspace resolve", "err", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+			return
+		}
+		if ws == nil {
+			writeWorkspaceError(w, http.StatusNotFound,
+				"workspace not found", ActionCreateNewWorkspace, true, nil)
+			return
+		}
+		switch ws.Status {
+		case store.WorkspaceStatusReady:
+			// proceed
+		case store.WorkspaceStatusAttached:
+			writeWorkspaceError(w, http.StatusConflict,
+				"workspace already attached to another sandbox",
+				ActionDetachOtherSandbox, false,
+				map[string]any{"holding_sandbox_id": ws.AttachedSandboxID})
+			return
+		case store.WorkspaceStatusNeedsRepair:
+			// ADR-0009: distinguish "first time we hit this" from "we already
+			// tried to repair and the disk is unrecoverable". The PATCH
+			// request_repair path tags repair_reason with RepairFailedPrefix
+			// after a failed FsckRepair; we flip the envelope to terminal+
+			// create_new_workspace in that case so agents don't loop on
+			// PATCH repair forever.
+			if workspace.IsRepairFailed(ws.RepairReason) {
+				writeWorkspaceError(w, http.StatusConflict,
+					"workspace is unrecoverable; create a new one",
+					ActionCreateNewWorkspace, true, nil)
+				return
+			}
+			writeWorkspaceError(w, http.StatusConflict,
+				"workspace needs repair",
+				ActionRequestRepair, false, nil)
+			return
+		case store.WorkspaceStatusDeleting, store.WorkspaceStatusCreating:
+			writeWorkspaceError(w, http.StatusConflict,
+				"workspace not in attachable state",
+				ActionWait, false, nil)
+			return
+		}
+
+		// Pre-attach safety check (issue #7): if the previous detach was
+		// unclean, run FsckPreen now — before the VM spawns and locks the
+		// disk file. Preen refusal flips the workspace to needs_repair and
+		// returns the request_repair envelope; the VM never spawns. Errors
+		// other than the structured refusal are surfaced as 500.
+		if err := s.workspaceMgr.PrepareAttach(r.Context(), ws.ID); err != nil {
+			if errors.Is(err, workspace.ErrPreenRefused) {
+				writeWorkspaceError(w, http.StatusConflict,
+					"workspace needs repair",
+					ActionRequestRepair, false, nil)
+				return
+			}
+			s.log.Error("prepare attach", "id", ws.ID, "err", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+			return
+		}
+	}
+
 	// Quota check.
 	if s.quota != nil {
 		if err := s.quota.CheckCreateQuota(r.Context(), ak.ID, req.TTL); err != nil {
@@ -229,10 +342,15 @@ func (s *Server) handleCreateSandbox(w http.ResponseWriter, r *http.Request) {
 	}
 
 	start := time.Now()
+	wsDiskPath := ""
+	if ws != nil {
+		wsDiskPath = ws.DiskPath
+	}
 	sb, err := s.manager.CreateSandbox(r.Context(), ak.ID, image, ttl, sandbox.VMResources{
-		VCPU:           req.VCPU,
-		MemMiB:         req.MemMiB,
-		ScratchSizeMiB: req.ScratchSizeMiB,
+		VCPU:              req.VCPU,
+		MemMiB:            req.MemMiB,
+		ScratchSizeMiB:    req.ScratchSizeMiB,
+		WorkspaceDiskPath: wsDiskPath,
 	})
 	if err != nil {
 		s.log.Error("create sandbox failed", "err", err)
@@ -254,6 +372,75 @@ func (s *Server) handleCreateSandbox(w http.ResponseWriter, r *http.Request) {
 	// Record metrics.
 	if s.metrics != nil {
 		s.metrics.RecordSandboxCreated(r.Context(), image, time.Since(start))
+	}
+
+	// Acquire Workspace attach lock now that we have a sandbox ID, then
+	// tell the in-VM agent to mount the data disk. Cold-boot path declares
+	// the drive in the FC config (see buildDrivesJSON in internal/sandbox);
+	// the vsock attach hands the agent the device + mount point so it can
+	// mount + read the beacon. ADR-0008 covers the two-disk split.
+	if ws != nil {
+		if err := s.workspaceMgr.AcquireAttach(r.Context(), ws.ID, sb.ID); err != nil {
+			// Roll back the sandbox so the caller can retry cleanly.
+			_ = s.manager.DestroySandbox(r.Context(), sb.ID)
+			var ce *workspace.AttachConflictError
+			if errors.As(err, &ce) {
+				writeWorkspaceError(w, http.StatusConflict,
+					"workspace already attached to another sandbox",
+					ActionDetachOtherSandbox, false,
+					map[string]any{"holding_sandbox_id": ce.HoldingSandboxID})
+				return
+			}
+			s.log.Error("workspace attach", "err", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+			return
+		}
+
+		result, err := s.manager.AttachWorkspaceInVM(r.Context(), sb.ID, "/workspace", ws.ID)
+		if err != nil {
+			// VM-side mount failed — release the lock and tear down so the
+			// caller can retry. The disk file is left intact; lock release
+			// records this as an unclean detach (preen runs on next attach
+			// once slice 7 lands).
+			_ = s.workspaceMgr.ReleaseAttach(r.Context(), ws.ID, false)
+			_ = s.manager.DestroySandbox(r.Context(), sb.ID)
+			s.log.Error("attach workspace in vm", "id", ws.ID, "sandbox", sb.ID, "err", err)
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "attach workspace: " + err.Error()})
+			return
+		}
+		if result.CreatedMountpoint && s.metrics != nil {
+			s.metrics.RecordWorkspaceImageMissingMountpoint(r.Context(), image)
+		}
+		// Beacon identity check (issue #7): the agent reads
+		// /workspace/.pyro/workspace.json and acks the embedded workspace_id.
+		// A mismatch, or no beacon at all (every workspace gets one when it is
+		// created, and an empty one means the agent mounted another disk),
+		// means the host's disk file was swapped with another
+		// Workspace's (file-shuffle, restore bug, manual fiddling). We
+		// transition to needs_repair with identity_mismatch, tear the
+		// sandbox down, and surface request_repair. The agent does NOT
+		// write to the disk before this check — its only operation was
+		// reading the beacon.
+		if result.BeaconWorkspaceID != ws.ID {
+			s.log.Warn("workspace beacon id mismatch",
+				"expected", ws.ID, "got", result.BeaconWorkspaceID, "sandbox", sb.ID)
+			// Best-effort unmount before tearing down the VM.
+			_ = s.manager.DetachWorkspaceInVM(r.Context(), sb.ID, "/workspace")
+			_ = s.workspaceMgr.ReleaseAttach(r.Context(), ws.ID, false)
+			if mrErr := s.workspaceMgr.MarkNeedsRepair(r.Context(), ws.ID, workspace.RepairReasonIdentityMismatch); mrErr != nil {
+				s.log.Error("mark needs_repair identity_mismatch", "id", ws.ID, "err", mrErr)
+			}
+			_ = s.manager.DestroySandbox(r.Context(), sb.ID)
+			s.publishEvent("workspace.needs_repair", map[string]any{
+				"id": ws.ID, "reason": workspace.RepairReasonIdentityMismatch,
+			})
+			writeWorkspaceError(w, http.StatusConflict,
+				"workspace identity mismatch",
+				ActionRequestRepair, false,
+				map[string]any{"reason": workspace.RepairReasonIdentityMismatch})
+			return
+		}
+		s.publishEvent("workspace.attached", map[string]any{"id": ws.ID, "sandbox_id": sb.ID})
 	}
 
 	// Audit log + SSE event.
@@ -305,8 +492,44 @@ func (s *Server) handleGetSandbox(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, sb)
 }
 
+// defaultUnmountTimeout is the slice-7 default for the workspace detach ack
+// deadline. Callers can override per request via ?unmount_timeout=, bounded
+// by maxUnmountTimeout. See issue #7 acceptance criteria.
+const (
+	defaultUnmountTimeout = 3 * time.Second
+	maxUnmountTimeout     = 30 * time.Second
+)
+
+// parseUnmountTimeout reads ?unmount_timeout=Xs (Go duration string) and
+// validates against [1ms, maxUnmountTimeout]. Empty string returns the
+// default. Returns (0, false, _) on invalid input so the caller can emit the
+// fix_input envelope.
+func parseUnmountTimeout(raw string) (time.Duration, bool, error) {
+	if raw == "" {
+		return defaultUnmountTimeout, true, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, false, err
+	}
+	if d <= 0 || d > maxUnmountTimeout {
+		return 0, false, fmt.Errorf("unmount_timeout must be in (0s, %s]", maxUnmountTimeout)
+	}
+	return d, true, nil
+}
+
 func (s *Server) handleDeleteSandbox(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
+
+	// Parse unmount_timeout up-front so an invalid value returns 400 before
+	// we touch the manager / VM.
+	unmountTimeout, ok, err := parseUnmountTimeout(r.URL.Query().Get("unmount_timeout"))
+	if !ok {
+		writeWorkspaceError(w, http.StatusBadRequest,
+			"invalid unmount_timeout: "+err.Error(),
+			ActionFixInput, false, nil)
+		return
+	}
 
 	// Check existence and ownership.
 	sb, err := s.store.GetSandbox(r.Context(), id)
@@ -326,10 +549,36 @@ func (s *Server) handleDeleteSandbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.manager.DestroySandbox(r.Context(), id); err != nil {
+	// In-VM detach BEFORE we kill the VM so the agent can sync + umount
+	// cleanly. We bound the wait by unmountTimeout so a hung agent doesn't
+	// stall the destroy path forever. Timeout → cleanDetach=false; the next
+	// attach will run FsckPreen.
+	var attachedWS *store.Workspace
+	cleanDetach := false
+	if s.workspaceMgr != nil {
+		attachedWS, _ = s.store.GetWorkspaceBySandbox(r.Context(), id)
+		if attachedWS != nil {
+			detachCtx, cancel := context.WithTimeout(r.Context(), unmountTimeout)
+			if err := s.manager.DetachWorkspaceInVM(detachCtx, id, "/workspace"); err != nil {
+				s.log.Warn("workspace detach in vm", "id", attachedWS.ID, "sandbox", id, "err", err)
+			} else {
+				cleanDetach = true
+			}
+			cancel()
+		}
+	}
+
+	// DestroySandboxDetached releases the attach lock once the VM is gone and
+	// records `cleanDetach` so the next attach knows whether to run FsckPreen.
+	if err := s.manager.DestroySandboxDetached(r.Context(), id, cleanDetach); err != nil {
 		s.log.Error("destroy sandbox failed", "id", id, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to destroy sandbox"})
 		return
+	}
+	if attachedWS != nil {
+		s.publishEvent("workspace.detached", map[string]any{
+			"id": attachedWS.ID, "sandbox_id": id, "clean": cleanDetach,
+		})
 	}
 
 	if s.metrics != nil {
@@ -423,6 +672,11 @@ func (s *Server) handleExecInSandbox(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleFileWrite(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	filePath := "/" + chi.URLParam(r, "*")
+
+	if isReservedWorkspacePath(filePath) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "path is reserved by pyro: " + filePath})
+		return
+	}
 
 	if ok := s.requireRunningSandbox(w, r, id); !ok {
 		return

@@ -135,6 +135,10 @@ func handleConnection(conn net.Conn, log *slog.Logger) {
 		handleFileWrite(conn, msg, log)
 	case protocol.TypeFileReadRequest:
 		handleFileRead(conn, msg, log)
+	case protocol.TypeAttachWorkspaceRequest:
+		handleAttachWorkspace(conn, msg, log)
+	case protocol.TypeDetachWorkspaceRequest:
+		handleDetachWorkspace(conn, msg, log)
 	default:
 		sendError(conn, fmt.Sprintf("unknown message type: %s", msg.Type))
 	}
@@ -174,7 +178,7 @@ func handleExec(conn net.Conn, msg *protocol.Envelope, log *slog.Logger) {
 	}
 
 	cmd := exec.CommandContext(ctx, req.Command[0], req.Command[1:]...)
-	if cwd := imageconfig.ResolveCwd(imgCfg, req.WorkDir); cwd != "" {
+	if cwd := imageconfig.ResolveCwd(imgCfg, req.WorkDir, currentWorkspaceMount()); cwd != "" {
 		cmd.Dir = cwd
 	}
 	// Inherit the agent's base environment, overlay the image's defaults, then

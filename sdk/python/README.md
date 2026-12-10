@@ -88,3 +88,69 @@ Kick off a pull, return a `PullOperation`. Use `await op.wait(timeout=...)` late
 
 ### `pyro.images.get(name)`
 Return current `ImageInfo`. 404 → `ImageNotFoundError`.
+
+## Workspaces
+
+A **Workspace** is a durable ext4 data disk mounted at `/workspace` inside a
+Sandbox. Files written under `/workspace` survive across Sandbox lifetimes;
+the rest of the FS is always pristine from the image. The default exec CWD
+flips to `/workspace` when a Workspace is attached.
+
+```python
+import asyncio
+from pyro_sdk import Pyro
+
+async def main():
+    pyro = Pyro(api_key="pk_...", base_url="http://localhost:8080")
+
+    ws = await pyro.workspaces.create(name="my-agent-project")
+    print(ws.id, ws.status, ws.virtual_size_bytes)
+
+    # Attach by name. Subsequent sandboxes can re-attach and read the files.
+    async with await pyro.sandbox.create(image="py312", workspace=ws.name) as sb:
+        await sb.exec("pip install requests")  # lands in /workspace
+        await sb.write_file("/workspace/seed.py", b"print('hi')")
+
+asyncio.run(main())
+```
+
+Workspace errors carry an ADR-0009 envelope so agents can decide
+algorithmically whether to retry, recover, or recreate:
+
+```python
+from pyro_sdk import NextAction, WorkspaceConflictError, WorkspaceNeedsRepairError
+
+try:
+    await pyro.sandbox.create(image="py312", workspace="my-agent-project")
+except WorkspaceConflictError as e:
+    if e.next_action is NextAction.DETACH_OTHER_SANDBOX:
+        ...  # another sandbox holds the workspace — detach + retry
+except WorkspaceNeedsRepairError:
+    await pyro.workspaces.request_repair("my-agent-project")
+```
+
+### `pyro.workspaces.create(name=, virtual_size_bytes=, ttl_seconds=)`
+Create a new workspace. Slug regex `[a-z0-9][a-z0-9-]{0,62}`.
+
+### `pyro.workspaces.get(name_or_id)` / `pyro.workspaces.list(status=)`
+Resolve by name or UUID; list scoped to the API key, optionally filtered by status.
+
+### `pyro.workspaces.delete(name_or_id)`
+Remove the workspace. Returns `409` / `WorkspaceConflictError` while attached.
+
+### `pyro.workspaces.rename(name_or_id, new_name)` / `update_ttl(name_or_id, n)`
+Mutate metadata via `PATCH`. Rename does **not** reset the idle TTL.
+
+### `pyro.workspaces.request_repair(name_or_id)`
+Opt into destructive `e2fsck -y` on a `needs_repair` workspace.
+
+### Typed exceptions
+
+| Exception | Typical cause |
+|---|---|
+| `WorkspaceNotFoundError` | 404 — unknown or TTL-reaped workspace |
+| `WorkspaceConflictError` | 409 — already attached, name in use, transient |
+| `WorkspaceNeedsRepairError` | Attach against `needs_repair`, repair not yet tried |
+| `WorkspaceUnrecoverableError` | Repair already failed — recreate |
+| `WorkspaceQuotaError` | 429 — per-key count or allocated-bytes cap hit |
+| `WorkspaceError` (base) | Forward-compat — `next_action == NextAction.UNKNOWN` |

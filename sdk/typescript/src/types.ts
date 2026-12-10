@@ -27,6 +27,41 @@ export interface CreateSandboxOptions {
   memMib?: number;
   /** Ephemeral scratch disk in MiB (0 = none). Mounted at /scratch with overlayfs. */
   scratchSizeMib?: number;
+  /** Workspace name or UUID to attach at `/workspace`. Attach errors carry the
+   * ADR-0009 envelope and surface as `WorkspaceError` subclasses. */
+  workspace?: string;
+}
+
+/** Durable Workspace metadata from the Pyro workspaces API.
+ *
+ * Mirrors `internal/store.Workspace`. Most fields are `omitempty` on the
+ * server, so empty values stay defaulted for in-flight or partial rows.
+ */
+export interface Workspace {
+  id: string;
+  name: string;
+  status: string;
+  virtualSizeBytes: number;
+  allocatedBytes: number;
+  ttlSeconds: number;
+  apiKeyId: string;
+  attachedSandboxId: string;
+  repairReason: string;
+  createdAt: string;
+  lastDetachedAt: string;
+  lastCleanDetach: boolean;
+}
+
+/** Options for `workspaces.create()`. */
+export interface CreateWorkspaceOptions {
+  name: string;
+  virtualSizeBytes?: number;
+  ttlSeconds?: number;
+}
+
+/** Options for `workspaces.list()`. */
+export interface ListWorkspacesOptions {
+  status?: string;
 }
 
 /** Options for executing a command. */

@@ -96,3 +96,11 @@ claim that job and nothing else. It is the only GitHub credential that ever
 reaches a sandbox, and it is independent of the controller credential.
 _Avoid_: Registration token, runner token (both name different, longer-lived
 things in GitHub's own API)
+
+**Workspace**:
+A durable data disk, owned by an API key, that outlives the sandboxes attached to it. A sandbox can attach one workspace, only at create, and sees it at `/workspace`. Everything else in the sandbox is ephemeral. One sandbox at a time holds a given workspace, and a workspace has no tie to a base image.
+_Avoid_: Volume, snapshot, persistent sandbox
+
+**Clean detach**:
+The end of an attachment where pyro-agent confirmed it unmounted `/workspace` before the sandbox ended. Every other end is unclean, and the next attach checks the disk first.
+_Avoid_: Graceful shutdown

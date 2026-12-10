@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pyrovm-sdk"
-version = "0.1.0"
+version = "0.2.0"
 description = "Python SDK for Pyro — open-source sandbox platform for AI agents"
 readme = "README.md"
 license = "MIT"

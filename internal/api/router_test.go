@@ -15,6 +15,7 @@ import (
 
 	"github.com/danievanzyl/pyro/internal/sandbox"
 	"github.com/danievanzyl/pyro/internal/store"
+	"github.com/go-chi/chi/v5"
 )
 
 func setupTestStore(t *testing.T) *store.Store {
@@ -114,6 +115,40 @@ func TestHealthEndpoint(t *testing.T) {
 	})
 }
 
+// TestFileWrite_RejectsReservedWorkspacePath asserts the file API guards the
+// /workspace/.pyro/* reserved namespace from writes. Reads are unaffected and
+// covered separately.
+func TestFileWrite_RejectsReservedWorkspacePath(t *testing.T) {
+	cases := []string{
+		"workspace/.pyro/workspace.json",
+		"workspace/.pyro/anything",
+		"workspace/.pyro/nested/deep",
+		"workspace/foo/../.pyro/sneaky",
+	}
+	for _, p := range cases {
+		t.Run(p, func(t *testing.T) {
+			req := httptest.NewRequest("PUT", "/sandboxes/sbx-1/files/"+p, strings.NewReader("hello"))
+			req.Header.Set("Content-Type", "text/plain")
+			// Mount on a chi router so URLParam("*") resolves identically to prod.
+			rctx := chi.NewRouteContext()
+			rctx.URLParams.Add("id", "sbx-1")
+			rctx.URLParams.Add("*", p)
+			req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+
+			w := httptest.NewRecorder()
+			s := &Server{}
+			s.handleFileWrite(w, req)
+
+			if w.Code != http.StatusForbidden {
+				t.Fatalf("status = %d want 403; body=%s", w.Code, w.Body.String())
+			}
+			if !strings.Contains(w.Body.String(), "reserved") {
+				t.Errorf("body missing 'reserved': %s", w.Body.String())
+			}
+		})
+	}
+}
+
 func TestValidName(t *testing.T) {
 	valid := []string{"python", "node", "ubuntu", "my-image", "python-3.12", "node_22", "a", "A1"}
 	for _, name := range valid {
@@ -127,6 +162,39 @@ func TestValidName(t *testing.T) {
 	for _, name := range invalid {
 		if validName.MatchString(name) {
 			t.Errorf("expected %q to be invalid", name)
+		}
+	}
+}
+
+func TestIsReservedWorkspacePath(t *testing.T) {
+	reserved := []string{
+		"/workspace/.pyro/workspace.json",
+		"/workspace/.pyro/anything",
+		"/workspace/.pyro/nested/deep/file",
+		"/workspace/.pyro",
+		"/workspace/.pyro/",
+		// Traversal that resolves under /workspace/.pyro must also be caught.
+		"/workspace/foo/../.pyro/x",
+		"/workspace/./.pyro/x",
+		"//workspace//.pyro//x",
+	}
+	for _, p := range reserved {
+		if !isReservedWorkspacePath(p) {
+			t.Errorf("expected %q reserved", p)
+		}
+	}
+
+	allowed := []string{
+		"/workspace/file.txt",
+		"/workspace/.pyrosomething/x",
+		"/workspace/dir/.pyro-not-reserved",
+		"/etc/passwd",
+		"/workspace",
+		"/",
+	}
+	for _, p := range allowed {
+		if isReservedWorkspacePath(p) {
+			t.Errorf("expected %q allowed", p)
 		}
 	}
 }

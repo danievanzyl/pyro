@@ -22,6 +22,10 @@ from pyro_sdk.images import (
 )
 from pyro_sdk.models import SandboxInfo
 from pyro_sdk.sandbox import Sandbox
+from pyro_sdk.workspaces import (
+    _WorkspacesNamespace,
+    workspace_error_from_response,
+)
 
 
 class _SandboxNamespace:
@@ -38,6 +42,7 @@ class _SandboxNamespace:
         vcpu: int = 0,
         mem_mib: int = 0,
         scratch_size_mib: int = 0,
+        workspace: str | None = None,
     ) -> Sandbox:
         """Create a new sandbox.
 
@@ -49,6 +54,9 @@ class _SandboxNamespace:
             scratch_size_mib: Ephemeral scratch disk in MiB (0 = none).
                 Mounted at /scratch with overlayfs on /usr, /var, /etc
                 so package installs write to scratch instead of rootfs.
+            workspace: Workspace name or UUID to attach at ``/workspace``.
+                Attach errors carry the ADR-0009 envelope and surface as
+                :class:`WorkspaceError` subclasses.
 
         Returns:
             A Sandbox instance ready for use.
@@ -60,8 +68,22 @@ class _SandboxNamespace:
             body["mem_mib"] = mem_mib
         if scratch_size_mib > 0:
             body["scratch_size_mib"] = scratch_size_mib
+        if workspace is not None:
+            body["workspace"] = workspace
 
-        data = await self._client._request("POST", "/sandboxes", json=body)
+        url = f"{self._client._base_url}/api/sandboxes"
+        resp = await self._client._http.post(
+            url, json=body, headers=self._client._headers()
+        )
+        if not resp.is_success:
+            # Workspace-attach errors carry the structured envelope; route
+            # them through the workspace classifier so callers can catch
+            # typed exceptions. Non-workspace failures fall back to the
+            # shared response checker.
+            if workspace is not None:
+                raise workspace_error_from_response(resp)
+            self._client._check_response(resp)
+        data = resp.json()
         info = SandboxInfo.from_dict(data)
         return Sandbox(self._client, info)
 
@@ -106,6 +128,7 @@ class Pyro:
         self._http = httpx.AsyncClient(timeout=timeout)
         self.sandbox = _SandboxNamespace(self)
         self.images = _ImagesNamespace(self)
+        self.workspaces = _WorkspacesNamespace(self)
 
     # --- image plumbing (delegated to images.py) ---
     async def _image_get(self, name: str):

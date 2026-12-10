@@ -1,5 +1,34 @@
 """Error types for the Pyro SDK."""
 
+from __future__ import annotations
+
+from enum import Enum
+from typing import Any
+
+
+class NextAction(str, Enum):
+    """Closed-set recovery hint shipped on Workspace + attach errors.
+
+    See ADR-0009. New server values surface as ``UNKNOWN`` so older clients
+    don't crash on a forward-compat addition.
+    """
+
+    CREATE_NEW_WORKSPACE = "create_new_workspace"
+    REQUEST_REPAIR = "request_repair"
+    DETACH_OTHER_SANDBOX = "detach_other_sandbox"
+    WAIT = "wait"
+    FIX_INPUT = "fix_input"
+    UNKNOWN = "unknown"
+
+    @classmethod
+    def parse(cls, raw: str | None) -> "NextAction":
+        if raw is None:
+            return cls.UNKNOWN
+        try:
+            return cls(raw)
+        except ValueError:
+            return cls.UNKNOWN
+
 
 class PyroError(Exception):
     """Base error for all Pyro SDK errors."""
@@ -94,6 +123,91 @@ class ImageConflictError(ImageError):
         self.image_name = name
         self.existing_source = existing_source
         self.requested_source = requested_source
+
+
+class WorkspaceError(PyroError):
+    """Base for Workspace + sandbox-attach errors.
+
+    Carries the structured ADR-0009 envelope. Subclasses are selected
+    primarily by ``next_action``, secondarily by HTTP status. Unknown
+    ``next_action`` values fall back to the base class with
+    ``next_action == NextAction.UNKNOWN``.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        next_action: NextAction = NextAction.UNKNOWN,
+        terminal: bool = False,
+        status_code: int | None = None,
+        details: dict[str, Any] | None = None,
+    ):
+        super().__init__(message, status_code=status_code)
+        self.next_action = next_action
+        self.terminal = terminal
+        self.details = details or {}
+
+
+class WorkspaceNotFoundError(WorkspaceError):
+    """404 — workspace doesn't exist (typically TTL-reaped, terminal)."""
+
+
+class WorkspaceConflictError(WorkspaceError):
+    """409/400/4xx transient conflict — caller can retry after acting."""
+
+
+class WorkspaceNeedsRepairError(WorkspaceError):
+    """Attach against a workspace in ``needs_repair`` — repair not yet tried."""
+
+
+class WorkspaceUnrecoverableError(WorkspaceError):
+    """Terminal failure — repair already failed; create a new workspace."""
+
+
+class WorkspaceQuotaError(WorkspaceError):
+    """429 — per-key Workspace count or allocated-bytes quota exceeded."""
+
+
+def _classify_workspace_error(
+    status: int,
+    message: str,
+    next_action: NextAction,
+    terminal: bool,
+    details: dict[str, Any] | None,
+) -> WorkspaceError:
+    """Pick the right subclass given (status, next_action, terminal).
+
+    Order matters: 404 is always NotFound; 429 is always Quota; the
+    request_repair hint always means NeedsRepair (regardless of status);
+    terminal flag picks Unrecoverable next; the remaining transient
+    actions collapse to Conflict; everything else falls back to the
+    base WorkspaceError.
+    """
+    kwargs: dict[str, Any] = dict(
+        next_action=next_action,
+        terminal=terminal,
+        status_code=status,
+        details=details,
+    )
+    if next_action == NextAction.UNKNOWN:
+        return WorkspaceError(message, **kwargs)
+    if status == 404:
+        return WorkspaceNotFoundError(message, **kwargs)
+    if status == 429:
+        return WorkspaceQuotaError(message, **kwargs)
+    if next_action == NextAction.REQUEST_REPAIR:
+        return WorkspaceNeedsRepairError(message, **kwargs)
+    if terminal:
+        return WorkspaceUnrecoverableError(message, **kwargs)
+    if next_action in (
+        NextAction.DETACH_OTHER_SANDBOX,
+        NextAction.WAIT,
+        NextAction.FIX_INPUT,
+        NextAction.CREATE_NEW_WORKSPACE,
+    ):
+        return WorkspaceConflictError(message, **kwargs)
+    return WorkspaceError(message, **kwargs)
 
 
 class ImageTooLargeError(ImageError):

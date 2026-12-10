@@ -84,10 +84,19 @@ func MergeEnv(image []string, req map[string]string) []string {
 	return out
 }
 
-// ResolveCwd returns reqCwd if set, otherwise the image's WorkDir.
-func ResolveCwd(image *ImageConfig, reqCwd string) string {
+// ResolveCwd returns the working directory for an exec, in priority order:
+// reqCwd (explicit caller override) > workspaceMount (durable /workspace when
+// a Workspace is attached) > image.WorkDir. Empty string when nothing applies.
+//
+// The workspace-mount tier exists so commands like `npm install` and
+// `git clone` land in the persistent area without the caller passing flags —
+// see ADR-0008 (two-disk architecture) and PRD danievanzyl/pyro#5.
+func ResolveCwd(image *ImageConfig, reqCwd, workspaceMount string) string {
 	if reqCwd != "" {
 		return reqCwd
+	}
+	if workspaceMount != "" {
+		return workspaceMount
 	}
 	if image == nil {
 		return ""

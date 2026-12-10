@@ -106,3 +106,82 @@ func TestReadMessageEmptyReader(t *testing.T) {
 		t.Fatal("expected error for empty reader")
 	}
 }
+
+func TestAttachWorkspaceRoundtrip(t *testing.T) {
+	msg := &Envelope{
+		Type: TypeAttachWorkspaceRequest,
+		Payload: &AttachWorkspaceRequest{
+			Device:              "/dev/vdb",
+			MountPoint:          "/workspace",
+			ExpectedWorkspaceID: "ws-abc",
+		},
+	}
+	var buf bytes.Buffer
+	if err := WriteMessage(&buf, msg); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadMessage(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Type != TypeAttachWorkspaceRequest {
+		t.Errorf("type = %q, want %q", got.Type, TypeAttachWorkspaceRequest)
+	}
+	req, err := DecodePayload[AttachWorkspaceRequest](got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.Device != "/dev/vdb" || req.MountPoint != "/workspace" || req.ExpectedWorkspaceID != "ws-abc" {
+		t.Errorf("got %+v", req)
+	}
+}
+
+func TestAttachWorkspaceResponseRoundtrip(t *testing.T) {
+	msg := &Envelope{
+		Type: TypeAttachWorkspaceResponse,
+		Payload: &AttachWorkspaceResponse{
+			BeaconWorkspaceID: "ws-abc",
+			CreatedMountpoint: true,
+		},
+	}
+	var buf bytes.Buffer
+	if err := WriteMessage(&buf, msg); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadMessage(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := DecodePayload[AttachWorkspaceResponse](got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.BeaconWorkspaceID != "ws-abc" || !resp.CreatedMountpoint {
+		t.Errorf("got %+v", resp)
+	}
+}
+
+func TestDetachWorkspaceRoundtrip(t *testing.T) {
+	msg := &Envelope{
+		Type:    TypeDetachWorkspaceRequest,
+		Payload: &DetachWorkspaceRequest{MountPoint: "/workspace"},
+	}
+	var buf bytes.Buffer
+	if err := WriteMessage(&buf, msg); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadMessage(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Type != TypeDetachWorkspaceRequest {
+		t.Errorf("type = %q, want %q", got.Type, TypeDetachWorkspaceRequest)
+	}
+	req, err := DecodePayload[DetachWorkspaceRequest](got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.MountPoint != "/workspace" {
+		t.Errorf("mount_point = %q", req.MountPoint)
+	}
+}

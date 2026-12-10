@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/danievanzyl/pyro/internal/protocol"
-	"github.com/danievanzyl/pyro/internal/sandbox"
 	"github.com/danievanzyl/pyro/internal/store"
 	"github.com/go-chi/chi/v5"
 	"github.com/gorilla/websocket"
@@ -37,11 +36,11 @@ type wsExecOutput struct {
 }
 
 // SetupWebSocketRoutes adds WebSocket routes to an existing chi router.
-func SetupWebSocketRoutes(r chi.Router, mgr *sandbox.Manager, st *store.Store, log *slog.Logger) {
+func SetupWebSocketRoutes(r chi.Router, mgr sandboxManager, st *store.Store, log *slog.Logger) {
 	r.Get("/sandboxes/{id}/ws", handleWebSocketExec(mgr, st, log))
 }
 
-func handleWebSocketExec(mgr *sandbox.Manager, st *store.Store, log *slog.Logger) http.HandlerFunc {
+func handleWebSocketExec(mgr sandboxManager, st *store.Store, log *slog.Logger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := chi.URLParam(r, "id")
 
