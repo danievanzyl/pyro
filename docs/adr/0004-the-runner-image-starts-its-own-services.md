@@ -61,7 +61,7 @@ workflows in three repositories to avoid it, and leaves every bare `docker`
 command in a job step still broken.
 
 **Adding an init system to the image** was rejected. It contradicts the boot
-contract, which is settled and which `CONTEXT.md` records: the image's `CMD` never
+contract, which is settled and which `GLOSSARY.md` records: the image's `CMD` never
 runs, and pyro-agent is PID 1. An init would have to replace pyro-agent, which
 would take the vsock protocol with it.
 
