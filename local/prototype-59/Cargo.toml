@@ -1,0 +1,14 @@
+# PROTOTYPE for #59 — throwaway spike, not production. Branch prototype/59-libkrun-static.
+[package]
+name = "prototype-59"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+libkrun = { version = "=1.19.8", features = ["blk", "net"] }
+# Vendors bzip2 instead of linking the host libbz2.
+bzip2-sys = { version = "0.1", features = ["static"] }
+
+[profile.release]
+strip = true
