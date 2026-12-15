@@ -1,6 +1,6 @@
 # pyro-local runs a guest helper before the command
 
-pyro-local installs a small static helper into every root during image preparation. libkrun's init starts it as the workload through `KRUN_INIT`. The helper mounts the `-v` virtio-fs tags (read-only through `krun_add_virtiofs3` when `:ro` is given), reads argv, env and workdir as JSON from a virtio-fs tag, changes to the workdir (creating it if missing), and calls `execve` on the command. libkrun's init still waits for the command and reports its exit code. The helper has no channel to the host and is gone after `exec`, so it is not a guest agent: the "no guest agent" decision of #60 stands. Decided in #65, map #56.
+pyro-local copies a small static helper into every run's boot root, the per-run virtio-fs directory libkrun uses as `/` (ADR 0012). libkrun's init starts it as the workload through `KRUN_INIT`. The helper mounts the `-v` virtio-fs tags (read-only through `krun_add_virtiofs3` when `:ro` is given), reads argv, env and workdir as JSON from a virtio-fs tag, changes to the workdir (creating it if missing), and calls `execve` on the command. libkrun's init still waits for the command and reports its exit code. The helper has no channel to the host and is gone after `exec`, so it is not a guest agent: the "no guest agent" decision of #60 stands. Decided in #65, map #56.
 
 ## Why
 
@@ -18,6 +18,6 @@ libkrun 1.19.8 cannot deliver the CLI contract on its own:
 
 ## Consequences
 
-- Image preparation (#62) must place the helper in each root, and the helper must be built for the guest architecture.
+- The helper is embedded in pyro-local and copied into each boot root, so image preparation never modifies an image (#62, ADR 0012). The helper must be built for the guest architecture.
 - Argv, env and workdir reach the guest exactly as given, without the kernel command-line size limit.
 - The exit code still travels through libkrun's init, which reports it only for a virtio-fs root. pyro-local exits 125 and never reports 0 when no code arrives.
